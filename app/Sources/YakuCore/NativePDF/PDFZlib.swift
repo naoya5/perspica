@@ -8,10 +8,42 @@ import Foundation
 public enum PDFZlib {
     /// Wraps `data` in a zlib stream: header, raw DEFLATE, Adler-32.
     public static func compress(_ data: Data) -> Data {
-        var out = Data([0x78, 0x9C])
-        out.append(deflate(data))
-        out.append(adler32(data))
-        return out
+        let sum = checksum(data)
+        var capacity = max(64, data.count + data.count / 1000 + 64)
+        while capacity <= 1 << 30 {
+            var output = Data(count: capacity + 6)
+            let written: Int = output.withUnsafeMutableBytes { destination -> Int in
+                guard let base = destination.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                base[0] = 0x78
+                base[1] = 0x9C
+                return data.withUnsafeBytes { source -> Int in
+                    // The encoder wants a valid source pointer even for empty input.
+                    var empty: UInt8 = 0
+                    return withUnsafePointer(to: &empty) { scratch in
+                        compression_encode_buffer(base + 2, capacity,
+                                                  source.bindMemory(to: UInt8.self).baseAddress ?? scratch,
+                                                  data.count, nil, COMPRESSION_ZLIB)
+                    }
+                }
+            }
+            if written > 0 {
+                let trailerStart = 2 + written
+                output[trailerStart] = UInt8(truncatingIfNeeded: sum >> 24)
+                output[trailerStart + 1] = UInt8(truncatingIfNeeded: sum >> 16)
+                output[trailerStart + 2] = UInt8(truncatingIfNeeded: sum >> 8)
+                output[trailerStart + 3] = UInt8(truncatingIfNeeded: sum)
+                output.count = trailerStart + 4
+                return output
+            }
+            capacity *= 2
+        }
+        return Data([
+            0x78, 0x9C,
+            UInt8(truncatingIfNeeded: sum >> 24),
+            UInt8(truncatingIfNeeded: sum >> 16),
+            UInt8(truncatingIfNeeded: sum >> 8),
+            UInt8(truncatingIfNeeded: sum),
+        ])
     }
 
     /// Inflates a zlib stream and checks its Adler-32 trailer. Returns nil for
@@ -33,7 +65,7 @@ public enum PDFZlib {
         let chunkSize = 65536
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
         defer { buffer.deallocate() }
-        let decoded: Data? = payload.withUnsafeBytes { raw -> Data? in
+        let result: (data: Data, adler: UInt32)? = payload.withUnsafeBytes { raw in
             guard let source = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
             var stream = compression_stream(dst_ptr: buffer, dst_size: 0, src_ptr: source, src_size: 0,
                                             state: nil)
@@ -43,6 +75,9 @@ public enum PDFZlib {
             stream.src_ptr = source
             stream.src_size = raw.count
             var output = Data()
+            output.reserveCapacity(min(payload.count * 4, 1 << 24))
+            var a: UInt64 = 1
+            var b: UInt64 = 0
             var status = COMPRESSION_STATUS_OK
             while status == COMPRESSION_STATUS_OK {
                 stream.dst_ptr = buffer
@@ -50,47 +85,28 @@ public enum PDFZlib {
                 status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                 switch status {
                 case COMPRESSION_STATUS_OK, COMPRESSION_STATUS_END:
-                    output.append(buffer, count: chunkSize - stream.dst_size)
+                    let produced = chunkSize - stream.dst_size
+                    if produced > 0 {
+                        output.append(buffer, count: produced)
+                        var i = 0
+                        while i < produced {
+                            a += UInt64(buffer[i])
+                            b += a
+                            i += 1
+                        }
+                        a %= 65521
+                        b %= 65521
+                    }
                 default:
                     return nil
                 }
             }
-            return output
+            return (output, UInt32(b) << 16 | UInt32(a))
         }
         // The streaming decoder reports a corrupt stream as an error, so the
         // checksum only has to catch data that decodes to the wrong bytes.
-        guard let decoded, checksum(decoded) == expected else { return nil }
-        return decoded
-    }
-
-    /// Raw DEFLATE of `data`. The buffer starts at the worst case size for
-    /// stored blocks and grows only if the encoder still reports failure.
-    private static func deflate(_ data: Data) -> Data {
-        var capacity = max(64, data.count + data.count / 1000 + 64)
-        while capacity <= 1 << 30 {
-            var output = Data(count: capacity)
-            let written = output.withUnsafeMutableBytes { destination -> Int in
-                guard let destination = destination.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return data.withUnsafeBytes { source -> Int in
-                    // The encoder wants a valid source pointer even for empty input.
-                    var empty: UInt8 = 0
-                    return withUnsafePointer(to: &empty) { scratch in
-                        compression_encode_buffer(destination, capacity,
-                                                  source.bindMemory(to: UInt8.self).baseAddress ?? scratch,
-                                                  data.count, nil, COMPRESSION_ZLIB)
-                    }
-                }
-            }
-            if written > 0 { return output.prefix(written) }
-            capacity *= 2
-        }
-        return Data()
-    }
-
-    private static func adler32(_ data: Data) -> Data {
-        let sum = checksum(data)
-        return Data([UInt8(truncatingIfNeeded: sum >> 24), UInt8(truncatingIfNeeded: sum >> 16),
-                     UInt8(truncatingIfNeeded: sum >> 8), UInt8(truncatingIfNeeded: sum)])
+        guard let result, result.adler == expected else { return nil }
+        return result.data
     }
 
     private static func checksum(_ data: Data) -> UInt32 {

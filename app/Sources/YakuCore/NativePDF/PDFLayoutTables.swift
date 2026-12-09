@@ -18,10 +18,16 @@ enum PDFLayoutTables {
 
     /// True when the line sits inside a table region. The centre of the line
     /// decides, so that a row touching the top rule still counts as a row.
+    /// A small horizontal tolerance catches cells whose text slightly overhangs
+    /// a rule edge, while keeping vertical bounds exact so captions stay outside.
     static func contains(_ regions: [CGRect], line: LayoutLine) -> Bool {
         guard !regions.isEmpty else { return false }
-        let point = CGPoint(x: line.bounds.midX, y: line.bounds.midY)
-        return regions.contains { $0.contains(point) }
+        let midX = line.bounds.midX
+        let midY = line.bounds.midY
+        return regions.contains { region in
+            midY >= region.minY && midY <= region.maxY
+                && midX >= region.minX - 2 && midX <= region.maxX + 2
+        }
     }
 
     // MARK: - Rules
@@ -31,13 +37,14 @@ enum PDFLayoutTables {
     /// table's rules from an unrelated rule elsewhere on the page.
     private static func ruleRegions(graphics: [PDFGraphic], pageBox: CGRect) -> [CGRect] {
         let minimumWidth = max(0.2 * pageBox.width, 40)
-        let rules = graphics.compactMap { graphic -> CGRect? in
+        let rawSegments = graphics.compactMap { graphic -> CGRect? in
             guard graphic.kind == .path else { return nil }
             let box = graphic.bounds
             // A filled rule is a few points tall, a stroked one has no height.
-            guard box.height <= 4, box.width >= minimumWidth else { return nil }
+            guard box.height <= 4, box.width > 0 else { return nil }
             return box
         }
+        let rules = mergeHorizontalRules(rawSegments).filter { $0.width >= minimumWidth }
         var groups: [[CGRect]] = []
         for rule in rules.sorted(by: { $0.minX < $1.minX }) {
             if let index = groups.firstIndex(where: { group in
@@ -58,6 +65,29 @@ enum PDFLayoutTables {
             guard top - bottom >= 20, top - bottom <= 0.9 * pageBox.height else { return nil }
             return CGRect(x: left, y: bottom, width: right - left, height: top - bottom)
         }
+    }
+
+    /// Merges collinear horizontal rule segments drawn cell-by-cell into single
+    /// horizontal rules so bordered tables from office/web PDFs are recognised.
+    private static func mergeHorizontalRules(_ segments: [CGRect]) -> [CGRect] {
+        guard segments.count >= 2 else { return segments }
+        let sorted = segments.sorted { lhs, rhs in
+            if abs(lhs.midY - rhs.midY) > 2 { return lhs.midY > rhs.midY }
+            return lhs.minX < rhs.minX
+        }
+        var merged: [CGRect] = []
+        merged.reserveCapacity(sorted.count)
+        for segment in sorted {
+            if let last = merged.last,
+               abs(last.midY - segment.midY) <= 2,
+               segment.minX <= last.maxX + 2,
+               segment.maxX >= last.minX - 2 {
+                merged[merged.count - 1] = last.union(segment)
+            } else {
+                merged.append(segment)
+            }
+        }
+        return merged
     }
 
     // MARK: - Rows without rules
@@ -107,26 +137,40 @@ enum PDFLayoutTables {
         return gap >= 0 && gap <= 1.6 * max(top.fontSize, bottom.fontSize)
     }
 
-    /// A block of rows that share at least three column starts and are mostly
-    /// numbers.
+    /// A block of rows that share at least three column alignments (left, right,
+    /// or centred) and are mostly numbers. Multi-line wrapped cells inside the
+    /// grid are tolerated as long as at least three full rows define the columns.
     private static func gridRegion(_ rows: [[LayoutLine]]) -> CGRect? {
         guard rows.count >= 3 else { return nil }
-        let cells = rows.map { row in row.flatMap(cells(of:)) }
-        guard cells.allSatisfy({ $0.count >= 3 }) else { return nil }
+        let rowCells = rows.map { row in row.flatMap(cells(of:)) }
+        let fullRows = rowCells.filter { $0.count >= 3 }
+        guard fullRows.count >= 3 else { return nil }
+        // Require the majority of rows to be full table rows so unrelated prose
+        // above or below is not absorbed.
+        guard fullRows.count * 2 >= rowCells.count else { return nil }
         let size = PDFLayoutGlyphs.median(rows.flatMap { $0.map(\.fontSize) })
         let tolerance = 0.5 * size
-        var columns: [CGFloat] = []
-        for row in cells {
+        var columnCenters: [CGFloat] = []
+        for row in fullRows {
             for cell in row {
-                guard !columns.contains(where: { abs($0 - cell.start) <= tolerance }) else { continue }
-                let support = cells.filter { other in
+                let mid = (cell.start + cell.end) / 2
+                guard !columnCenters.contains(where: { abs($0 - mid) <= tolerance * 2 }) else { continue }
+                let leftSupport = fullRows.filter { other in
                     other.contains { abs($0.start - cell.start) <= tolerance }
                 }.count
-                if support >= 3 { columns.append(cell.start) }
+                let rightSupport = fullRows.filter { other in
+                    other.contains { abs($0.end - cell.end) <= tolerance }
+                }.count
+                let centerSupport = fullRows.filter { other in
+                    other.contains { abs(($0.start + $0.end) / 2 - mid) <= tolerance }
+                }.count
+                if max(leftSupport, max(rightSupport, centerSupport)) >= 3 {
+                    columnCenters.append(mid)
+                }
             }
         }
-        guard columns.count >= 3 else { return nil }
-        let all = cells.flatMap { $0 }
+        guard columnCenters.count >= 3 else { return nil }
+        let all = fullRows.flatMap { $0 }
         let numeric = all.filter { isNumeric($0.text) }.count
         guard 2 * numeric >= all.count else { return nil }
         return rows.flatMap { $0 }.reduce(CGRect.null) { $0.union($1.bounds) }
@@ -134,15 +178,15 @@ enum PDFLayoutTables {
 
     /// The cells of one piece of a row: its glyphs split wherever the gap is
     /// wide enough to be a column gutter.
-    private static func cells(of line: LayoutLine) -> [(start: CGFloat, text: String)] {
-        var cells: [(start: CGFloat, text: String)] = []
+    private static func cells(of line: LayoutLine) -> [(start: CGFloat, end: CGFloat, text: String)] {
+        var cells: [(start: CGFloat, end: CGFloat, text: String)] = []
         var start: CGFloat?
         var text = ""
         var rightEdge: CGFloat?
         for glyph in line.glyphs {
             guard !glyph.isSpace else { continue }
             if let edge = rightEdge, glyph.box.minX - edge > 2 * line.fontSize {
-                if let begin = start { cells.append((begin, text)) }
+                if let begin = start { cells.append((begin, edge, text)) }
                 start = nil
                 text = ""
             }
@@ -150,7 +194,7 @@ enum PDFLayoutTables {
             text += glyph.unicode
             rightEdge = max(rightEdge ?? glyph.box.minX, glyph.box.maxX)
         }
-        if let begin = start { cells.append((begin, text)) }
+        if let begin = start, let edge = rightEdge { cells.append((begin, edge, text)) }
         return cells
     }
 

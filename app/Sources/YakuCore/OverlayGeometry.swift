@@ -82,17 +82,15 @@ public enum OverlayGeometry {
         let minY = snap(rect.minY)
         let maxX = snap(rect.maxX)
         let maxY = snap(rect.maxY)
-        return CGRect(
-            x: minX,
-            y: minY,
-            width: max(0, maxX - minX),
-            height: max(0, maxY - minY)
-        )
+        let minPixel = 1 / factor
+        let width = rect.width > 0 ? max(minPixel, maxX - minX) : 0
+        let height = rect.height > 0 ? max(minPixel, maxY - minY) : 0
+        return CGRect(x: minX, y: minY, width: width, height: height)
     }
 
     public static func wideningWidth(frame: CGRect, neighbors: [CGRect], captureRight: CGFloat, gap: CGFloat = 8) -> CGFloat? {
         var boundary = captureRight
-        for other in neighbors where other.minX >= frame.maxX - 1
+        for other in neighbors where other.minX >= frame.midX && other.maxX > frame.maxX
             && other.maxY > frame.minY && other.minY < frame.maxY {
             boundary = min(boundary, other.minX - gap)
         }
@@ -152,10 +150,17 @@ public enum OverlayGeometry {
         placed.reserveCapacity(sorted.count)
 
         let hasBounds = bounds.width > 0 && bounds.height > 0
-        let safeMinX = bounds.minX + paddingX
-        let safeMaxX = bounds.maxX - paddingX
-        let safeMinY = bounds.minY + paddingY
-        let safeMaxY = bounds.maxY - paddingY
+        let factor = scale > 0 ? scale : 1
+        let effPadX = hasBounds ? min(max(paddingX, 0), bounds.width / 2) : max(paddingX, 0)
+        let effPadY = hasBounds ? min(max(paddingY, 0), bounds.height / 2) : max(paddingY, 0)
+        let safeMinX = bounds.minX + effPadX
+        let safeMaxX = bounds.maxX - effPadX
+        let safeMinY = bounds.minY + effPadY
+        let safeMaxY = bounds.maxY - effPadY
+        let snappedSafeMinX = (safeMinX * factor).rounded(.up) / factor
+        let snappedSafeMaxX = (safeMaxX * factor).rounded(.down) / factor
+        let snappedSafeMinY = (safeMinY * factor).rounded(.up) / factor
+        let snappedSafeMaxY = (safeMaxY * factor).rounded(.down) / factor
 
         for item in sorted {
             var width = max(item.frame.width, item.width)
@@ -165,7 +170,7 @@ public enum OverlayGeometry {
 
             // Horizontal clamping to window bounds.
             if hasBounds {
-                let maxAllowedWidth = max(1, safeMaxX - safeMinX)
+                let maxAllowedWidth = max(1 / factor, safeMaxX - safeMinX)
                 if width > maxAllowedWidth { width = maxAllowedWidth }
                 if x < safeMinX { x = safeMinX }
                 if x + width > safeMaxX { x = max(safeMinX, safeMaxX - width) }
@@ -174,8 +179,7 @@ public enum OverlayGeometry {
             // Avoid colliding with any already-placed block above that shares
             // horizontal columns. Repeat until convergence so cascading pushes
             // cannot land on another previously-placed block.
-            let minOverlap: CGFloat = 2
-            let clearance = verticalGap + paddingY * 2
+            let clearance = verticalGap + effPadY * 2
             var moved = true
             var passes = 0
             while moved && passes < placed.count {
@@ -183,6 +187,7 @@ public enum OverlayGeometry {
                 passes += 1
                 for previous in placed {
                     let prevRect = previous.rect
+                    let minOverlap = min(2, min(width, prevRect.width) * 0.5)
                     let overlapX = min(x + width, prevRect.maxX) - max(x, prevRect.minX)
                     guard overlapX > minOverlap else { continue }
                     let prevBottomWithGap = prevRect.minY - clearance
@@ -197,14 +202,39 @@ public enum OverlayGeometry {
 
             // Vertical clamping to window bounds.
             if hasBounds {
-                let maxAllowedHeight = max(1, safeMaxY - safeMinY)
+                let maxAllowedHeight = max(1 / factor, safeMaxY - safeMinY)
                 if height > maxAllowedHeight { height = maxAllowedHeight }
                 if top > safeMaxY { top = safeMaxY }
                 if top - height < safeMinY { top = min(safeMaxY, safeMinY + height) }
             }
 
             let candidate = CGRect(x: x, y: top - height, width: width, height: height)
-            let snapped = snapToPixelGrid(candidate, scale: scale)
+            var snapped = snapToPixelGrid(candidate, scale: scale)
+            // Keep snapped edges inside padded bounds even when bounds have non-integer coordinates.
+            if hasBounds {
+                if snappedSafeMinX <= snappedSafeMaxX {
+                    if snapped.maxX > snappedSafeMaxX {
+                        let shiftedX = max(snappedSafeMinX, snappedSafeMaxX - snapped.width)
+                        let clampedWidth = min(snapped.width, snappedSafeMaxX - shiftedX)
+                        snapped = CGRect(x: shiftedX, y: snapped.minY, width: max(1 / factor, clampedWidth), height: snapped.height)
+                    }
+                    if snapped.minX < snappedSafeMinX {
+                        let clampedWidth = min(snapped.width, snappedSafeMaxX - snappedSafeMinX)
+                        snapped = CGRect(x: snappedSafeMinX, y: snapped.minY, width: max(1 / factor, clampedWidth), height: snapped.height)
+                    }
+                }
+                if snappedSafeMinY <= snappedSafeMaxY {
+                    if snapped.maxY > snappedSafeMaxY {
+                        let shiftedY = max(snappedSafeMinY, snappedSafeMaxY - snapped.height)
+                        let clampedHeight = min(snapped.height, snappedSafeMaxY - shiftedY)
+                        snapped = CGRect(x: snapped.minX, y: shiftedY, width: snapped.width, height: max(1 / factor, clampedHeight))
+                    }
+                    if snapped.minY < snappedSafeMinY {
+                        let clampedHeight = min(snapped.height, snappedSafeMaxY - snappedSafeMinY)
+                        snapped = CGRect(x: snapped.minX, y: snappedSafeMinY, width: snapped.width, height: max(1 / factor, clampedHeight))
+                    }
+                }
+            }
             placed.append((id: item.id, rect: snapped))
         }
 

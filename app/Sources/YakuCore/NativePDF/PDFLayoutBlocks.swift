@@ -398,7 +398,8 @@ enum PDFLayoutRoles {
     }
 
     /// A caption that wraps keeps its class on the following lines of the same
-    /// block, so that the whole caption becomes one paragraph.
+    /// block, so that the whole caption becomes one paragraph. Both flush-left,
+    /// centred, and hanging-indent ("Figure 1: ...") continuations are kept.
     private static func continueCaptions(run: [Int], lines: inout [LayoutLine],
                                          metrics: PDFLayoutColumns.Metrics, bodySize: CGFloat) {
         var caption: LayoutLine?
@@ -408,8 +409,14 @@ enum PDFLayoutRoles {
                 caption = line
                 continue
             }
-            guard let start = caption, line.lineClass == .text,
-                  aligned(line, with: start),
+            guard let start = caption, line.lineClass == .text else {
+                caption = nil
+                continue
+            }
+            let hangingIndent = line.bounds.minX > start.bounds.minX
+                && line.bounds.minX - start.bounds.minX <= 8 * start.fontSize
+                && abs(line.fontSize - start.fontSize) <= 0.12 * start.fontSize
+            guard aligned(line, with: start) || hangingIndent,
                   start.baseline - line.baseline <= 1.45 * metrics.leading,
                   line.fontSize <= 1.15 * bodySize,
                   !isShort(start, metrics: metrics) else {
@@ -590,9 +597,12 @@ enum PDFLayoutRoles {
     static func startsWithListMarker(_ text: String) -> Bool {
         let trimmed = text.drop(while: { $0 == " " })
         guard let first = trimmed.first else { return false }
-        if "•◦▪▫‣∙·○●■□–".contains(first) { return true }
+        if "•◦▪▫‣∙·○●■□–・◆◇▸▹►▻✓✔➤➢".contains(first) { return true }
         let rest = trimmed.dropFirst()
-        // "1." / "1)" / "(a)" / "a)" followed by a space.
+        if (first == "-" || first == "—" || first == "*"), rest.first == " " {
+            return true
+        }
+        // "1." / "1)" / "(12)" / "(a)" / "a)" followed by a space.
         if first.isNumber {
             var index = trimmed.startIndex
             var digits = 0
@@ -608,9 +618,17 @@ enum PDFLayoutRoles {
             }
             return false
         }
-        if first == "(", rest.count >= 3, let letter = rest.first, letter.isLetter || letter.isNumber {
-            let afterLetter = rest.dropFirst()
-            if let close = afterLetter.first, close == ")", afterLetter.dropFirst().first == " " { return true }
+        if first == "(" {
+            var index = rest.startIndex
+            var innerCount = 0
+            while index < rest.endIndex, rest[index].isLetter || rest[index].isNumber, innerCount < 4 {
+                index = rest.index(after: index)
+                innerCount += 1
+            }
+            if innerCount >= 1, index < rest.endIndex, rest[index] == ")" {
+                let afterClose = rest.index(after: index)
+                if afterClose < rest.endIndex, rest[afterClose] == " " { return true }
+            }
         }
         if first.isLetter, let mark = rest.first, mark == ")" || mark == ".",
            rest.dropFirst().first == " " {

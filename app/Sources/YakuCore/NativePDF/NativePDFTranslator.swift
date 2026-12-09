@@ -651,7 +651,7 @@ public enum NativePDFTranslator {
                     inputPieces.append(.text(text))
                 case .formula(let number):
                     guard case .formula(_, let bounds, let baseline) = translated.formulas[number] else { continue }
-                    inputPieces.append(.inline(id: number, size: bounds.size, descent: max(0, baseline - bounds.minY)))
+                    inputPieces.append(.inline(id: number, size: bounds.size, descent: baseline - bounds.minY))
                 }
             }
             let input = PDFTypesetInput(

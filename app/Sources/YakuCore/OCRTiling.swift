@@ -154,13 +154,31 @@ public enum OCRTiling {
     }
 
     /// True when `inner` is spatially inside `outer` and its text is a
-    /// substring of `outer`'s text (typical when a tile edge cuts a line).
+    /// substring of `outer`'s text (typical when a tile edge cuts a line),
+    /// including the case where a clipped boundary character was misread.
     private static func isClippedFragment(inner: OCRLine, outer: OCRLine) -> Bool {
-        guard contains(outer, inner) else { return false }
+        let intersection = outer.rect.intersection(inner.rect)
+        guard !intersection.isNull else { return false }
+        let innerArea = inner.rect.width * inner.rect.height
+        guard innerArea > 0 else { return false }
+        let coverage = (intersection.width * intersection.height) / innerArea
+        guard coverage >= 0.5 else { return false }
+
         let innerText = inner.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let outerText = outer.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !innerText.isEmpty, outerText.count > innerText.count else { return false }
-        return outerText.contains(innerText)
+        if outerText.contains(innerText) { return true }
+
+        // If a tile seam sliced through a character at either end of `inner`,
+        // OCR may emit a corrupted edge character; match the uncorrupted core
+        // when the fragment sits almost entirely inside `outer` on the same line.
+        let taller = max(inner.rect.height, outer.rect.height)
+        guard coverage >= 0.85, taller > 0,
+              abs(inner.rect.height - outer.rect.height) <= taller * 0.35,
+              innerText.count >= 3 else {
+            return false
+        }
+        return outerText.contains(innerText.dropLast()) || outerText.contains(innerText.dropFirst())
     }
 
     /// True when two tile readings occupy essentially the same box (>= 80%

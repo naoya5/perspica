@@ -106,7 +106,18 @@ extension PDFTypesetter {
     /// Distance between two baselines. The original leading is honoured as long as it stays
     /// inside the range that keeps Japanese readable at the chosen size.
     private static func lineAdvance(_ input: PDFTypesetInput, size: CGFloat) -> CGFloat {
-        let original = input.lineCount > 1 ? input.box.height / CGFloat(input.lineCount) : input.fontSize * 1.2
+        let original: CGFloat
+        if input.lineCount > 1 {
+            // Paragraph bounds span from the bottom of the last line to the top of
+            // the first line: (lineCount - 1) * leading + fontSize.
+            if input.box.height > input.fontSize {
+                original = (input.box.height - input.fontSize) / CGFloat(input.lineCount - 1)
+            } else {
+                original = input.box.height / CGFloat(input.lineCount)
+            }
+        } else {
+            original = input.fontSize * 1.2
+        }
         return min(max(original, size * 1.15), size * 1.5)
     }
 
@@ -132,14 +143,15 @@ extension PDFTypesetter {
         var tallestInline: CGFloat = 0
         var widestInline: CGFloat = 0
         for piece in input.pieces {
-            if case .inline(_, let size, _) = piece {
-                tallestInline = max(tallestInline, size.height)
+            if case .inline(_, let size, let descent) = piece {
+                let effectiveHeight = max(size.height - descent, 0) + max(descent, 0)
+                tallestInline = max(tallestInline, effectiveHeight)
                 widestInline = max(widestInline, size.width)
             }
         }
         // Allow inline objects wider than the box without forcing an unnecessary shrink,
         // while still catching narrow columns/cells where glyphs would clip horizontally.
-        let widthLimit = max(input.box.width, widestInline) + 0.5
+        let widthLimit = max(input.box.width, widestInline) + 0.001
 
         func makeLayout(at size: CGFloat) -> PDFTypesetLayout {
             buildLayout(input, size: size, tallestInline: tallestInline)
@@ -211,14 +223,21 @@ struct PDFTypesetLayout {
 private final class PDFInlineBox {
     let id: Int
     let width: CGFloat
+    /// Non-negative metrics reported to CoreText so lines reserve enough room.
     let ascent: CGFloat
     let descent: CGFloat
+    /// Exact original box height and signed baseline offset (`baseline - bounds.minY`).
+    /// Negative `baselineOffset` represents an elevated inline object (e.g. superscript).
+    let height: CGFloat
+    let baselineOffset: CGFloat
 
-    init(id: Int, width: CGFloat, ascent: CGFloat, descent: CGFloat) {
+    init(id: Int, width: CGFloat, height: CGFloat, baselineOffset: CGFloat) {
         self.id = id
-        self.width = width
-        self.ascent = ascent
-        self.descent = descent
+        self.width = max(width, 0)
+        self.height = max(height, 0)
+        self.baselineOffset = baselineOffset
+        self.ascent = max(self.height - baselineOffset, 0)
+        self.descent = max(baselineOffset, 0)
     }
 }
 
@@ -251,12 +270,15 @@ extension PDFTypesetter {
         // A line holding a tall inline formula (a fraction) gets the height it needs,
         // otherwise the formula would overlap the line above.
         let tallestInline = precomputedTallest ?? input.pieces.reduce(CGFloat(0)) { tallest, piece in
-            if case .inline(_, let size, _) = piece { return max(tallest, size.height) }
+            if case .inline(_, let size, let descent) = piece {
+                return max(tallest, max(size.height - descent, 0) + max(descent, 0))
+            }
             return tallest
         }
+        let boxWidth = max(input.box.width, 1)
         let style = paragraphStyle(advance: advance, maximum: max(advance, tallestInline * 1.15),
                                    leading: CTFontGetLeading(font), alignment: input.alignment,
-                                   firstLineIndent: min(max(input.firstLineIndent, 0), input.box.width / 2))
+                                   firstLineIndent: min(max(input.firstLineIndent, 0), boxWidth / 2))
         let attributed = attributedText(input, font: font, style: style)
         let framesetter = CTFramesetterCreateWithAttributedString(attributed)
         // Every line holds at least one character, so this height can never clip a line.
@@ -264,7 +286,7 @@ extension PDFTypesetter {
         // The path's top edge is the box's top edge: CoreText starts the first line there,
         // which keeps the paragraph anchored to the original top.
         let pathRect = CGRect(x: input.box.minX, y: input.box.maxY - height,
-                              width: input.box.width, height: height)
+                              width: boxWidth, height: height)
         let path = CGPath(rect: pathRect, transform: nil)
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
         let visibleRange = CTFrameGetVisibleStringRange(frame)
@@ -297,9 +319,11 @@ extension PDFTypesetter {
                                                      effectiveRange: nil) as? PDFInlineBox
                 else { continue }
                 let offset = CTLineGetOffsetForStringIndex(line, range.location, nil)
-                placements[box.id] = CGRect(x: origins[index].x + offset,
-                                            y: origins[index].y - box.descent,
-                                            width: box.width, height: box.ascent + box.descent)
+                let placement = CGRect(x: origins[index].x + offset,
+                                       y: origins[index].y - box.baselineOffset,
+                                       width: box.width, height: box.height)
+                placements[box.id] = placement
+                used = used.union(placement)
             }
         }
         if used.isNull {
@@ -323,8 +347,8 @@ extension PDFTypesetter {
             case .text(let text):
                 result.append(NSAttributedString(string: text, attributes: base))
             case .inline(let id, let size, let descent):
-                let box = PDFInlineBox(id: id, width: max(size.width, 0),
-                                       ascent: max(size.height - descent, 0), descent: max(descent, 0))
+                let box = PDFInlineBox(id: id, width: size.width, height: size.height,
+                                       baselineOffset: descent)
                 var callbacks = CTRunDelegateCallbacks(version: kCTRunDelegateVersion1,
                                                        dealloc: inlineRelease,
                                                        getAscent: inlineAscent, getDescent: inlineDescent,

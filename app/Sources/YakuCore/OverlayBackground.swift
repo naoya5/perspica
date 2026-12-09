@@ -132,9 +132,12 @@ public enum OverlayBackground {
         around rect: CGRect,
         ringWidth: CGFloat = ringWidth
     ) -> RGBColor {
+        guard image.width > 0, image.height > 0,
+              image.pixels.count >= image.width * image.height * 4 else {
+            return .white
+        }
         let effectiveRing = max(1, ringWidth)
         let outer = rect.insetBy(dx: -effectiveRing, dy: -effectiveRing)
-        let step = stride(for: outer)
 
         let yStart = max(0, Int(outer.minY.rounded(.down)))
         let yEnd = min(image.height - 1, Int(outer.maxY.rounded(.up)))
@@ -145,38 +148,56 @@ public enum OverlayBackground {
             return fallback(in: image, rect: rect)
         }
 
+        // Compute stride from the ring's own pixel area (not the interior), and
+        // walk the four perimeter strips directly so large blocks sample all
+        // four edges evenly without scanning the interior.
+        let innerYStart = min(yEnd + 1, max(yStart, Int(rect.minY.rounded(.up))))
+        let innerYEnd = max(innerYStart, min(yEnd + 1, Int(rect.maxY.rounded(.up))))
+        let innerXStart = min(xEnd + 1, max(xStart, Int(rect.minX.rounded(.up))))
+        let innerXEnd = max(innerXStart, min(xEnd + 1, Int(rect.maxX.rounded(.up))))
+
+        let outerW = xEnd - xStart + 1
+        let outerH = yEnd - yStart + 1
+        let innerW = max(0, innerXEnd - innerXStart)
+        let innerH = max(0, innerYEnd - innerYStart)
+        let ringPixels = max(0, outerW * outerH - innerW * innerH)
+        let step = ringPixels > maximumSamples
+            ? max(1, Int((Double(ringPixels) / Double(maximumSamples)).squareRoot().rounded(.up)))
+            : 1
+
         var histR = [Int](repeating: 0, count: 256)
         var histG = [Int](repeating: 0, count: 256)
         var histB = [Int](repeating: 0, count: 256)
         var count = 0
-
-        let innerMinX = rect.minX
-        let innerMaxX = rect.maxX
-        let innerMinY = rect.minY
-        let innerMaxY = rect.maxY
         let width = image.width
         let pixels = image.pixels
 
-        var y = yStart
-        while y <= yEnd {
-            let fy = CGFloat(y)
-            let insideY = fy >= innerMinY && fy < innerMaxY
-            let rowBase = y * width
-            var x = xStart
-            while x <= xEnd {
-                defer { x += step }
-                if insideY {
-                    let fx = CGFloat(x)
-                    if fx >= innerMinX && fx < innerMaxX { continue }
+        func sampleStrip(x0: Int, x1: Int, y0: Int, y1: Int) {
+            guard x0 <= x1, y0 <= y1 else { return }
+            var y = y0
+            while y <= y1 {
+                let rowBase = y * width
+                var x = x0
+                while x <= x1 {
+                    let offset = (rowBase + x) * 4
+                    histR[Int(pixels[offset])] += 1
+                    histG[Int(pixels[offset + 1])] += 1
+                    histB[Int(pixels[offset + 2])] += 1
+                    count += 1
+                    x += step
                 }
-                let offset = (rowBase + x) * 4
-                histR[Int(pixels[offset])] += 1
-                histG[Int(pixels[offset + 1])] += 1
-                histB[Int(pixels[offset + 2])] += 1
-                count += 1
+                y += step
             }
-            y += step
         }
+
+        // Top strip
+        sampleStrip(x0: xStart, x1: xEnd, y0: yStart, y1: innerYStart - 1)
+        // Bottom strip
+        sampleStrip(x0: xStart, x1: xEnd, y0: innerYEnd, y1: yEnd)
+        // Left strip (between top and bottom)
+        sampleStrip(x0: xStart, x1: innerXStart - 1, y0: innerYStart, y1: innerYEnd - 1)
+        // Right strip (between top and bottom)
+        sampleStrip(x0: innerXEnd, x1: xEnd, y0: innerYStart, y1: innerYEnd - 1)
 
         guard count > 0 else { return fallback(in: image, rect: rect) }
         return RGBColor(
@@ -191,6 +212,10 @@ public enum OverlayBackground {
     /// to high-contrast black or white when readability is insufficient
     /// (SPEC 4.6 の 3).
     public static func textColor(in image: PixelImage, block rect: CGRect, background: RGBColor) -> RGBColor {
+        guard image.width > 0, image.height > 0,
+              image.pixels.count >= image.width * image.height * 4 else {
+            return contrasting(against: background)
+        }
         let step = stride(for: rect)
         let yStart = max(0, Int(rect.minY.rounded(.down)))
         let yEnd = min(image.height - 1, Int(rect.maxY.rounded(.up)))

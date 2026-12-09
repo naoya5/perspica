@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A small, bounded memo for expensive pure work.
 ///
@@ -12,19 +13,20 @@ import Foundation
 /// source, its translation, a few demo strings), so the table stays small and
 /// the policy stays simple.
 public final class Memo<Key: Hashable, Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [Key: Value] = [:]
+    private let state: OSAllocatedUnfairLock<[Key: Value]>
     private let limit: Int
 
     public init(limit: Int = 16) {
-        self.limit = max(1, limit)
+        let clamped = max(1, limit)
+        self.limit = clamped
+        var initial: [Key: Value] = [:]
+        initial.reserveCapacity(clamped)
+        self.state = OSAllocatedUnfairLock(uncheckedState: initial)
     }
 
     /// How many answers are held. Only for tests.
     public var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries.count
+        state.withLockUnchecked { $0.count }
     }
 
     /// The stored answer for `key`, or the result of `work` (which is then
@@ -32,23 +34,20 @@ public final class Memo<Key: Hashable, Value>: @unchecked Sendable {
     /// same missing key may both compute it; that is fine for the pure work
     /// this is used for, and it keeps the lock off the main thread's drawing.
     public func value(for key: Key, _ work: () -> Value) -> Value {
-        lock.lock()
-        let cached = entries[key]
-        lock.unlock()
-        if let cached { return cached }
+        if let cached = state.withLockUnchecked({ $0[key] }) {
+            return cached
+        }
 
         let computed = work()
 
-        lock.lock()
-        if entries.count >= limit { entries.removeAll(keepingCapacity: true) }
-        entries[key] = computed
-        lock.unlock()
+        state.withLockUnchecked { entries in
+            if entries.count >= limit { entries.removeAll(keepingCapacity: true) }
+            entries[key] = computed
+        }
         return computed
     }
 
     public func removeAll() {
-        lock.lock()
-        entries.removeAll(keepingCapacity: true)
-        lock.unlock()
+        state.withLockUnchecked { $0.removeAll(keepingCapacity: true) }
     }
 }
