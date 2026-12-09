@@ -58,24 +58,20 @@ struct ManagerPDFView: View {
             }
         }
         .frame(height: 150)
-        .padding(Design.pagePadding)
-        .scaleEffect(dropHover ? 1.02 : 1.0)
+        .scaleEffect(dropHover ? 1.01 : 1.0)
         .animation(.snappy(duration: 0.25), value: dropHover)
+        .padding(Design.pagePadding)
         .onDrop(of: [UTType.fileURL], isTargeted: $dropHover) { providers in
             handleDrop(providers)
         }
     }
 
     private var emptyState: some View {
-        VStack(spacing: Design.Space.m) {
-            Image(systemName: "doc.text")
-                .font(.system(size: 30, weight: .light))
-                .foregroundStyle(.tertiary)
-            Text("まだ PDF を訳していません")
-                .font(.system(size: Design.Font.body))
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ManagerPlaceholder(
+            systemImage: "doc.text",
+            title: "まだ PDF を訳していません",
+            message: "上の枠に PDF をドロップするか、「PDF を開く…」から選んでください。"
+        )
     }
 
     /// The full failure text, one line in the row and everything here.
@@ -108,6 +104,14 @@ struct ManagerPDFView: View {
             }
         }
         .listStyle(.inset)
+        .onChange(of: pdf.jobs.count) { _, _ in
+            pruneThumbnails()
+        }
+    }
+
+    private func pruneThumbnails() {
+        let activeIDs = Set(pdf.jobs.map(\.id))
+        thumbnails = thumbnails.filter { activeIDs.contains($0.key) }
     }
 
     private func row(_ job: PDFJob) -> some View {
@@ -122,6 +126,7 @@ struct ManagerPDFView: View {
                     .truncationMode(.middle)
                 HStack(spacing: Design.Space.s) {
                     Text("\(job.pageCount) ページ")
+                        .monospacedDigit()
                     Text(job.jobState.japaneseName)
                         .foregroundStyle(stateColor(job))
                     if job.jobState == .running || job.jobState == .queued {
@@ -134,14 +139,16 @@ struct ManagerPDFView: View {
                 }
                 .font(.system(size: Design.Font.caption))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
 
                 if job.jobState == .running {
                     ProgressView(value: job.progress)
+                        .progressViewStyle(.linear)
                         .frame(maxWidth: 260)
                 }
                 if job.jobState == .failed, !job.errorMessage.isEmpty {
                     // one line in the row; the whole message is in 詳細.
-                    HStack(spacing: Design.Space.s) {
+                    HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {
                         Text(job.errorMessage)
                             .font(.system(size: Design.Font.caption))
                             .foregroundStyle(.red)
@@ -153,6 +160,7 @@ struct ManagerPDFView: View {
                         }
                         .controlSize(.small)
                         .buttonStyle(.borderless)
+                        .fixedSize()
                         .popover(isPresented: Binding(
                             get: { errorJobID == job.id },
                             set: { if !$0 { errorJobID = nil } }
@@ -162,10 +170,10 @@ struct ManagerPDFView: View {
                     }
                 }
             }
-
-            Spacer(minLength: Design.Space.s)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             actions(job)
+                .fixedSize()
         }
         .padding(.vertical, 4)
         .contextMenu {
@@ -221,6 +229,7 @@ struct ManagerPDFView: View {
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .background(.quaternary, in: .rect(cornerRadius: 4, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         } else {
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(.quaternary)
@@ -236,7 +245,9 @@ struct ManagerPDFView: View {
     /// the row's `.task(id:)`, so it lives as long as the row. The generator does
     /// not stop when cancelled, so a row that went away drops the result.
     private func loadThumbnail(for job: PDFJob) async {
-        guard thumbnails[job.id] == nil, let url = PDFIntake.resolve(job.inputBookmark) else { return }
+        guard thumbnails[job.id] == nil else { return }
+        let bookmark = job.inputBookmark
+        guard let url = await PDFIntake.resolveInBackground(bookmark), !Task.isCancelled else { return }
         let request = QLThumbnailGenerator.Request(
             fileAt: url,
             size: CGSize(width: 68, height: 88),

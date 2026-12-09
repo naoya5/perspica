@@ -41,7 +41,7 @@ struct ManagerTranslateView: View {
 
     private var sourcePane: some View {
         VStack(alignment: .leading, spacing: Design.Space.s) {
-            HStack(spacing: Design.Space.s) {
+            HStack(alignment: .center, spacing: Design.Space.s) {
                 ManagerSectionLabel(text: "原文")
                 Spacer(minLength: 0)
                 if let language = coordinator.manager.sourceLanguage {
@@ -49,33 +49,38 @@ struct ManagerTranslateView: View {
                         .font(.system(size: Design.Font.caption))
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()
+                        .lineLimit(1)
                 }
             }
+            .frame(height: 22)
             // the input is a card of its own, so 原文 and 訳文 read as two
             // faces of the same tool rather than one white sheet.
             //
-            // A vertical TextField, the same control the panel's source field
-            // uses: TextEditor keeps an empty scrollbar track down its
-            // right edge even with .scrollIndicators(.hidden) (seen in the
-            // screenshots); the field does not.
-            TextField("訳したい文を入力", text: Binding(
-                get: { coordinator.manager.sourceText },
-                set: {
-                    coordinator.manager.sourceText = $0
-                    coordinator.managerTextChanged()
-                }
-            ), axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15))
-                .lineLimit(4...)
-                .accessibilityLabel("訳したい文")
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .designCard(padding: Design.Space.m)
-                .frame(maxHeight: .infinity)
+            // A vertical TextField inside a ScrollView keeps long inputs
+            // scrollable without showing TextEditor's empty scrollbar track.
+            ScrollView {
+                TextField("訳したい文を入力", text: Binding(
+                    get: { coordinator.manager.sourceText },
+                    set: {
+                        coordinator.manager.sourceText = $0
+                        coordinator.managerTextChanged()
+                    }
+                ), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .lineLimit(4...)
+                    .accessibilityLabel("訳したい文")
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            .defaultScrollAnchor(.top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .designCard(padding: Design.Space.m)
 
             Text("⌘↩ で訳す")
                 .font(.system(size: Design.Font.caption))
                 .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .frame(height: 16, alignment: .leading)
         }
         .padding(Design.pagePadding)
         .frame(minWidth: 300, maxWidth: .infinity)
@@ -85,7 +90,7 @@ struct ManagerTranslateView: View {
 
     private var translationPane: some View {
         VStack(alignment: .leading, spacing: Design.Space.s) {
-            HStack(spacing: Design.Space.s) {
+            HStack(alignment: .center, spacing: Design.Space.s) {
                 ManagerSectionLabel(text: "訳文")
                 // The direction of the pair, in the header where it is read
                 // first.
@@ -96,6 +101,7 @@ struct ManagerTranslateView: View {
                 Spacer(minLength: Design.Space.s)
                 copyButton
             }
+            .frame(height: 22)
             translationBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .designCard(padding: Design.Space.m)
@@ -110,6 +116,7 @@ struct ManagerTranslateView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .contentTransition(.numericText())
+                .frame(height: 16, alignment: .leading)
         }
         .padding(Design.pagePadding)
         .frame(minWidth: 300, maxWidth: .infinity)
@@ -156,14 +163,14 @@ struct ManagerTranslateView: View {
             }
         case .failed(let failure):
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                     Text(failure.message)
-                        .font(.system(size: 13))
+                        .font(.system(size: Design.Font.body))
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack(spacing: 8) {
+                HStack(spacing: Design.Space.s) {
                     if failure == .modelMissing {
                         Button("モデルを取得") { WindowBridge.shared.openManager(page: .models) }
                     } else {
@@ -192,6 +199,7 @@ struct ManagerTranslateView: View {
         }
         .buttonStyle(.borderless)
         .controlSize(.small)
+        .fixedSize()
         .disabled(coordinator.manager.translation.isEmpty)
         .help("訳文をコピー")
         .accessibilityLabel("訳文をコピー")
@@ -276,6 +284,7 @@ struct ManagerTranslateView: View {
         } label: {
             Text(title)
                 .font(.system(size: 11))
+                .fixedSize()
                 .foregroundStyle(selected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .padding(.horizontal, 9)
                 .frame(height: 22)

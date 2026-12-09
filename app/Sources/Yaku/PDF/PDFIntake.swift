@@ -100,4 +100,11 @@ enum PDFIntake {
             bookmarkDataIsStale: &stale
         )
     }
+
+    static func resolveInBackground(_ bookmark: Data) async -> URL? {
+        guard !bookmark.isEmpty else { return nil }
+        return await Task.detached(priority: .utility) {
+            resolve(bookmark)
+        }.value
+    }
 }

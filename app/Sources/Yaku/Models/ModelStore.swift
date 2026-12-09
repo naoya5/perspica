@@ -52,12 +52,12 @@ enum ModelStore {
     /// A GGUF to fall back on when nothing is picked or downloaded, from the
     /// `YAKU_DEV_MODEL` environment variable. Development and verification runs
     /// set it; an app opened from Finder never has it.
-    static var developmentModelPath: String? {
+    static let developmentModelPath: String? = {
         guard let value = ProcessInfo.processInfo.environment["YAKU_DEV_MODEL"], !value.isEmpty else {
             return nil
         }
         return (value as NSString).expandingTildeInPath
-    }
+    }()
 
     struct Resolution {
         let path: String

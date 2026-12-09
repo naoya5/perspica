@@ -19,52 +19,50 @@ enum AppPaths {
     static var isUsingDataDirectory: Bool { overrideSupport != nil }
 
     /// The real Application Support folder, ignoring `--data-dir`.
-    static var standardSupportDirectory: URL {
+    static let standardSupportDirectory: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         return ensure(base.appendingPathComponent("Perspica"))
-    }
+    }()
 
-    static var legacySupportDirectory: URL {
-        standardSupportDirectory.deletingLastPathComponent().appendingPathComponent("Yaku")
-    }
+    static let legacySupportDirectory: URL = standardSupportDirectory
+        .deletingLastPathComponent()
+        .appendingPathComponent("Yaku")
 
-    static var legacyLogsDirectory: URL {
-        libraryDirectory.appendingPathComponent("Logs/Yaku")
-    }
+    static let legacyLogsDirectory: URL = libraryDirectory
+        .appendingPathComponent("Logs/Yaku")
 
-    static var supportDirectory: URL {
+    static let supportDirectory: URL = {
         if let overrideSupport { return ensure(overrideSupport) }
         return standardSupportDirectory
-    }
+    }()
 
-    static var logsDirectory: URL {
+    static let logsDirectory: URL = {
         if let overrideSupport { return ensure(overrideSupport.appendingPathComponent("logs")) }
         return ensure(libraryDirectory.appendingPathComponent("Logs/Perspica"))
-    }
+    }()
 
-    private static var libraryDirectory: URL {
-        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
+    private static let libraryDirectory: URL = {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library")
-        return base
-    }
+    }()
 
-    static var enginePIDFile: URL { supportDirectory.appendingPathComponent("engine.pid") }
-    static var storeURL: URL { supportDirectory.appendingPathComponent("Perspica.store") }
-    static var modelsDirectory: URL { ensure(supportDirectory.appendingPathComponent("models")) }
+    static let enginePIDFile: URL = supportDirectory.appendingPathComponent("engine.pid")
+    static let storeURL: URL = supportDirectory.appendingPathComponent("Perspica.store")
+    static let modelsDirectory: URL = ensure(supportDirectory.appendingPathComponent("models"))
     /// Only one Yaku runs at a time (SPEC 7.1). The lock is deliberately in the
     /// standard folder even under `--data-dir`, so two demo runs cannot both be
     /// up at once.
-    static var lockFile: URL { standardSupportDirectory.appendingPathComponent("Perspica.lock") }
+    static let lockFile: URL = standardSupportDirectory.appendingPathComponent("Perspica.lock")
     /// The shell script the watchdog runs (SPEC 7.1).
-    static var watchdogScript: URL { supportDirectory.appendingPathComponent("engine-watchdog.sh") }
+    static let watchdogScript: URL = supportDirectory.appendingPathComponent("engine-watchdog.sh")
     /// Where the watchdog writes the llama-server pid it started.
-    static var watchdogPidFile: URL { supportDirectory.appendingPathComponent("engine-watchdog.pid") }
+    static let watchdogPidFile: URL = supportDirectory.appendingPathComponent("engine-watchdog.pid")
     /// The settings file used instead of `UserDefaults` when `--data-dir` is set.
-    static var settingsFile: URL { supportDirectory.appendingPathComponent("settings.json") }
-    static var engineLog: URL { logsDirectory.appendingPathComponent("engine.log") }
-    static var appLog: URL { logsDirectory.appendingPathComponent("app.log") }
-    static var pdfLog: URL { logsDirectory.appendingPathComponent("pdf.log") }
+    static let settingsFile: URL = supportDirectory.appendingPathComponent("settings.json")
+    static let engineLog: URL = logsDirectory.appendingPathComponent("engine.log")
+    static let appLog: URL = logsDirectory.appendingPathComponent("app.log")
+    static let pdfLog: URL = logsDirectory.appendingPathComponent("pdf.log")
 
     @discardableResult
     private static func ensure(_ url: URL) -> URL {

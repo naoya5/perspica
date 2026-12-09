@@ -125,12 +125,19 @@ final class TranslationStore {
     func pruneHistory(olderThanDays days: Int) -> Int {
         guard days > 0 else { return 0 }
         let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
-        let descriptor = FetchDescriptor<HistoryItem>(predicate: #Predicate { $0.date < cutoff })
-        guard let old = try? context.fetch(descriptor), !old.isEmpty else { return 0 }
-        for item in old { context.delete(item) }
-        save()
-        AppLog.write("store: pruned \(old.count) history rows older than \(days) days")
-        return old.count
+        let predicate = #Predicate<HistoryItem> { $0.date < cutoff }
+        let count = (try? context.fetchCount(FetchDescriptor<HistoryItem>(predicate: predicate))) ?? 0
+        guard count > 0 else { return 0 }
+        do {
+            try context.delete(model: HistoryItem.self, where: predicate)
+            try context.save()
+            AppLog.write("store: pruned \(count) history rows older than \(days) days")
+            return count
+        } catch {
+            context.rollback()
+            AppLog.write("store: pruning history failed \(error)")
+            return 0
+        }
     }
 
     // MARK: cache
@@ -274,10 +281,11 @@ final class TranslationStore {
     func seedGlossaryIfNeeded() {
         let count = glossaryCount
         guard count == 0 else { return }
-        for entry in GlossaryEntry.samples() { context.insert(entry) }
+        let samples = GlossaryEntry.samples()
+        for entry in samples { context.insert(entry) }
         invalidateGlossaryMemo()
         save()
-        AppLog.write("store: seeded \(GlossaryEntry.samples().count) glossary samples (disabled)")
+        AppLog.write("store: seeded \(samples.count) glossary samples (disabled)")
     }
 
     var glossaryCount: Int {
@@ -294,7 +302,11 @@ final class TranslationStore {
     /// The enabled entries, in table order, as the pairs the prompt uses.
     func enabledGlossaryPairs() -> [GlossaryPair] {
         if let enabledGlossaryMemo { return enabledGlossaryMemo }
-        let pairs = glossary().filter(\.enabled).map(\.pair)
+        let descriptor = FetchDescriptor<GlossaryEntry>(
+            predicate: #Predicate { $0.enabled },
+            sortBy: [SortDescriptor(\.sortOrder, order: .forward)]
+        )
+        let pairs = ((try? context.fetch(descriptor)) ?? []).map(\.pair)
         enabledGlossaryMemo = pairs
         return pairs
     }
@@ -312,8 +324,17 @@ final class TranslationStore {
         enabledGlossaryIndexMemo = nil
     }
 
+    private func nextGlossarySortOrder() -> Int {
+        var descriptor = FetchDescriptor<GlossaryEntry>(
+            sortBy: [SortDescriptor(\.sortOrder, order: .reverse)]
+        )
+        descriptor.fetchLimit = 1
+        let maxOrder = (try? context.fetch(descriptor))?.first?.sortOrder ?? -1
+        return maxOrder + 1
+    }
+
     func addGlossaryEntry(source: String, target: String, enabled: Bool = true) -> GlossaryEntry {
-        let order = (glossary().map(\.sortOrder).max() ?? -1) + 1
+        let order = nextGlossarySortOrder()
         let entry = GlossaryEntry(source: source, target: target, enabled: enabled, sortOrder: order)
         context.insert(entry)
         invalidateGlossaryMemo()
@@ -322,7 +343,7 @@ final class TranslationStore {
     }
 
     func addGlossaryEntries(_ rows: [GlossaryCSV.Row]) {
-        var order = (glossary().map(\.sortOrder).max() ?? -1) + 1
+        var order = nextGlossarySortOrder()
         for row in rows {
             context.insert(GlossaryEntry(
                 source: row.source,
@@ -378,10 +399,10 @@ final class TranslationStore {
 
     /// Flushes pending edits (the glossary table edits rows in place, and the
     /// PDF job's progress is written as it runs).
-    func saveNow() {
-        // Glossary rows are edited in place and then saved through here, so
-        // the memo cannot tell whether one of them changed.
-        invalidateGlossaryMemo()
+    func saveNow(invalidatingGlossary: Bool = true) {
+        if invalidatingGlossary {
+            invalidateGlossaryMemo()
+        }
         save()
     }
 

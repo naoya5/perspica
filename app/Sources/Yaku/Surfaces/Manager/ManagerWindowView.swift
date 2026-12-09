@@ -32,9 +32,7 @@ struct ManagerWindowView: View {
         })
         .onAppear {
             WindowBridge.shared.adopt(openWindow: openWindow, openSettings: openSettings)
-            model.reloadHistory()
-            model.reloadGlossary()
-            model.refreshInstalled()
+            model.refresh(for: state.section)
             AppLog.write("manager: appeared on \(state.section.rawValue)")
         }
         .onDisappear {
@@ -72,23 +70,29 @@ struct ManagerWindowView: View {
     }
 
     private var engineFooter: some View {
-        HStack(spacing: Design.Space.s) {
-            Circle()
-                .fill(engineTone)
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("エンジン")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Text(model.engineStatusText)
-                    .font(.system(size: Design.Font.caption))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
+        VStack(spacing: 0) {
+            Divider()
+            HStack(alignment: .center, spacing: Design.Space.s) {
+                Circle()
+                    .fill(engineTone)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("エンジン")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text(model.engineStatusText)
+                        .font(.system(size: Design.Font.caption))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .padding(.horizontal, Design.Space.m)
+            .padding(.vertical, Design.Space.s)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(model.engineStatusText)
         }
-        .padding(.horizontal, Design.Space.m)
-        .padding(.vertical, Design.Space.s)
     }
 
     /// The footer's dot: the same state word the text shows, in one colour.
@@ -107,7 +111,7 @@ struct ManagerWindowView: View {
     /// an in-memory store: history, cache and glossary edits made now are lost
     /// at quit, and the user should know rather than find an empty history.
     private func storeBanner(_ location: URL) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {
+        HStack(alignment: .center, spacing: Design.Space.m) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
@@ -116,14 +120,16 @@ struct ManagerWindowView: View {
                 Text("\(location.path) を開けませんでした。このまま使えますが、終了すると履歴と用語集の変更は消えます。")
                     .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: Design.Space.s)
             Button("ログを開く") {
                 AppLog.write("manager: open log from the store banner")
                 NSWorkspace.shared.open(AppPaths.appLog)
             }
             .controlSize(.small)
+            .fixedSize()
         }
         .padding(.horizontal, Design.Space.m)
         .padding(.vertical, Design.Space.s)

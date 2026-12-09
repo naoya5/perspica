@@ -43,6 +43,9 @@ final class PDFQueue {
     private var pagesByJob: [UUID: String] = [:]
     private var cancelledJobID: UUID?
     private var progressGate = PDFProgressGate()
+    /// Minimum interval between non-stage-change progress updates on the main actor.
+    private var lastProgressNotifyTime: TimeInterval = 0
+    private static let progressThrottleInterval: TimeInterval = 0.1
     private var makeDual = true
 
     init(store: TranslationStore, engine: EngineManager) {
@@ -62,7 +65,7 @@ final class PDFQueue {
             job.jobState = .failed
             job.errorMessage = "Perspica が終了したため中断しました"
         }
-        store.saveNow()
+        store.saveNow(invalidatingGlossary: false)
         reload()
         AppLog.write("pdf: closed \(stale.count) job(s) left unfinished by the last session")
     }
@@ -142,11 +145,12 @@ final class PDFQueue {
         guard runningID == job.id else { return }
 
         progressGate = PDFProgressGate()
+        lastProgressNotifyTime = 0
         job.jobState = .running
         job.progress = 0
         job.stage = PDFStage.preparing
         job.errorMessage = ""
-        store.saveNow()
+        store.saveNow(invalidatingGlossary: false)
         onProgress?(job)
 
         // SPEC 7.1: the engine is started when a PDF arrives, and is not
@@ -295,8 +299,16 @@ final class PDFQueue {
     }
 
     private func progressed(_ job: PDFJob, value: Double, stage: String) {
-        guard job.id == runningID, progressGate.accepts(value: value, stage: stage) else { return }
-        job.progress = min(max(value, 0), 1)
+        guard job.id == runningID else { return }
+        let clamped = min(max(value, 0), 1)
+        let stageChanged = stage != job.stage
+        let now = ProcessInfo.processInfo.systemUptime
+        if !stageChanged && clamped < 1 && (now - lastProgressNotifyTime) < Self.progressThrottleInterval {
+            return
+        }
+        guard progressGate.accepts(value: clamped, stage: stage) else { return }
+        lastProgressNotifyTime = now
+        job.progress = clamped
         job.stage = stage
         onProgress?(job)
     }
@@ -353,7 +365,7 @@ final class PDFQueue {
             job.progress = 1
             job.stage = PDFStage.writing
         }
-        store.saveNow()
+        store.saveNow(invalidatingGlossary: false)
         if runningID == job.id {
             runningID = nil
             engine.endPDFWork()
@@ -379,10 +391,16 @@ final class PDFQueue {
         startNextIfIdle()
     }
 
-    private func cleanUpTemporary() {
+    private func cleanUpTemporary(synchronously: Bool = false) {
         guard let tempDirectory else { return }
-        try? FileManager.default.removeItem(at: tempDirectory)
         self.tempDirectory = nil
+        if synchronously {
+            try? FileManager.default.removeItem(at: tempDirectory)
+        } else {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: tempDirectory)
+            }
+        }
     }
 
     // MARK: actions
@@ -406,17 +424,20 @@ final class PDFQueue {
         job.progress = 0
         job.stage = PDFStage.preparing
         job.errorMessage = ""
-        store.saveNow()
+        store.saveNow(invalidatingGlossary: false)
         reload()
         startNextIfIdle()
     }
 
     func delete(_ job: PDFJob) {
         guard job.id != runningID else { return }
+        let tempDir = temporaryDirectory(for: job)
         store.deletePDFJob(job)
         pagesByJob[job.id] = nil
         // An output kept after a failed placement goes with the job.
-        try? FileManager.default.removeItem(at: temporaryDirectory(for: job))
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
         reload()
     }
 
@@ -464,7 +485,7 @@ final class PDFQueue {
         jobTask?.cancel()
         jobTask = nil
         if runningID != nil { engine.endPDFWork() }
-        cleanUpTemporary()
+        cleanUpTemporary(synchronously: true)
     }
 
     func openOutput(_ job: PDFJob, dual: Bool = false) {

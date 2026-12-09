@@ -90,6 +90,7 @@ private struct GeneralSettingsTab: View {
                     Text("登録できませんでした。~/Applications に置いた Perspica.app で試してください。")
                         .font(.system(size: Design.Font.caption))
                         .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } header: {
                 Text("起動")
@@ -160,11 +161,12 @@ private struct ShortcutSettingsTab: View {
 
             if !hotKeyStatus.failedBindingIDs.isEmpty {
                 Section {
-                    HStack(alignment: .top, spacing: Design.Space.s) {
+                    HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
                         Text("他のアプリが同じキーを使っているので、このキーは効きません。別のキーにしてください。")
                             .font(.system(size: Design.Font.label))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } header: {
                     Text("使えないキー")
@@ -173,11 +175,12 @@ private struct ShortcutSettingsTab: View {
 
             if !conflicts.isEmpty {
                 Section {
-                    HStack(alignment: .top, spacing: Design.Space.s) {
+                    HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.red)
                         Text("同じキーが重なっています。どちらかを変えてください。")
                             .font(.system(size: Design.Font.label))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } header: {
                     Text("重なり")
@@ -188,6 +191,7 @@ private struct ShortcutSettingsTab: View {
                 Text("パネルの中では ⌘↩（訳す）、⌘⇧C（コピー）、⌘D（入れ替え）、⌘O（PDF）、⌘P（ピン）、⌘N（管理画面）が使えます。")
                     .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } header: {
                 Text("パネルの中")
             }
@@ -248,7 +252,10 @@ private struct EngineSettingsTab: View {
 
             Section {
                 LabeledContent("状態", value: model.engineStatusText)
-                LabeledContent("メモリ", value: model.engineMemoryText)
+                LabeledContent("メモリ") {
+                    Text(model.engineMemoryText)
+                        .monospacedDigit()
+                }
                 HStack(spacing: Design.Space.s) {
                     Button("起動し直す") { Task { await model.engine.restart() } }
                     Button("止める") { Task { await model.engine.stop() } }
@@ -278,7 +285,7 @@ private struct PDFSettingsTab: View {
                     Text("選んだフォルダ").tag(false)
                 }
                 if !settings.pdfOutputSameFolder {
-                    HStack(spacing: Design.Space.s) {
+                    HStack(alignment: .center, spacing: Design.Space.s) {
                         Text(outputFolderText)
                             .font(.system(size: Design.Font.label))
                             .foregroundStyle(settings.pdfOutputFolder.isEmpty ? .secondary : .primary)
@@ -287,6 +294,7 @@ private struct PDFSettingsTab: View {
                         Spacer(minLength: Design.Space.s)
                         Button("選ぶ…") { chooseOutputFolder() }
                             .controlSize(.small)
+                            .fixedSize()
                     }
                 }
                 Toggle("完了したら開く", isOn: $settings.pdfOpenWhenDone)
@@ -345,22 +353,23 @@ private struct OverlaySettingsTab: View {
             }
 
             Section {
-                // The value sits with the label on the top line, and the
-                // slider gets the full width under it, instead of the value
-                // being wedged beside a short slider.
-                HStack {
-                    Text("重ねる文字の最小の大きさ")
-                    Spacer(minLength: Design.Space.s)
-                    Text("元の \(Int((settings.overlayMinScale * 100).rounded()))%")
-                        .font(.system(size: Design.Font.label))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
+                // Keep the label and its slider inside one grouped Form row so
+                // macOS does not insert a horizontal divider between them.
+                VStack(alignment: .leading, spacing: Design.Space.xs) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("重ねる文字の最小の大きさ")
+                        Spacer(minLength: Design.Space.s)
+                        Text("元の \(Int((settings.overlayMinScale * 100).rounded()))%")
+                            .font(.system(size: Design.Font.label))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                    }
+                    Slider(value: $settings.overlayMinScale, in: 0.5...1.0, step: 0.05) {
+                        Text("重ねる文字の最小の大きさ")
+                    }
+                    .labelsHidden()
                 }
-                Slider(value: $settings.overlayMinScale, in: 0.5...1.0, step: 0.05) {
-                    Text("重ねる文字の最小の大きさ")
-                }
-                .labelsHidden()
             } header: {
                 Text("重ねる文字")
             } footer: {
@@ -400,7 +409,7 @@ private struct PrivacySettingsTab: View {
             }
 
             Section {
-                HStack(spacing: Design.Space.s) {
+                HStack(alignment: .center, spacing: Design.Space.s) {
                     Button("履歴とキャッシュを消す", role: .destructive) {
                         let historyOK = model.store.deleteAllHistory()
                         let cacheOK = model.store.deleteAllCache()
@@ -413,6 +422,7 @@ private struct PrivacySettingsTab: View {
                         clearFailed = !cleared
                         AppLog.write(cleared ? "privacy: history, caches and logs cleared" : "privacy: some data could not be cleared")
                     }
+                    .fixedSize()
                     if cleared {
                         Text("消しました")
                             .font(.system(size: Design.Font.caption))
@@ -422,6 +432,7 @@ private struct PrivacySettingsTab: View {
                         Text("一部を消せませんでした。もう一度お試しください")
                             .font(.system(size: Design.Font.caption))
                             .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } header: {

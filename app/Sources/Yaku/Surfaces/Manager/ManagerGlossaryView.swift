@@ -35,12 +35,13 @@ struct ManagerGlossaryView: View {
         .navigationTitle("用語集")
         .toolbar { toolbarContent }
         .onAppear { model.reloadGlossary() }
+        .onDisappear { model.flushPendingGlossarySave() }
     }
 
     // MARK: header and footer
 
     private var header: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Design.Space.m) {
             Text("有効").frame(width: Self.enabledWidth, alignment: .leading)
             Text("原語").frame(maxWidth: .infinity, alignment: .leading)
             Text("訳語").frame(maxWidth: .infinity, alignment: .leading)
@@ -48,32 +49,38 @@ struct ManagerGlossaryView: View {
         .font(.system(size: Design.Font.caption, weight: .semibold))
         .foregroundStyle(.secondary)
         .padding(.horizontal, Design.Space.l)
-        .padding(.vertical, 6)
+        .padding(.vertical, Design.Space.s)
     }
 
     private var footer: some View {
-        HStack(spacing: 8) {
-            TextField("原語", text: $newSource)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 180)
-            TextField("訳語", text: $newTarget)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 180)
-            Button("追加") {
-                model.addGlossaryEntry(source: newSource, target: newTarget)
-                newSource = ""
-                newTarget = ""
+        VStack(alignment: .leading, spacing: Design.Space.xs) {
+            HStack(spacing: Design.Space.s) {
+                TextField("原語", text: $newSource)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 120, maxWidth: 220)
+                TextField("訳語", text: $newTarget)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 120, maxWidth: 220)
+                    .onSubmit { addNewEntry() }
+                Button("追加") { addNewEntry() }
+                    .fixedSize()
+                    .disabled(newSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer(minLength: 0)
             }
-            .disabled(newSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-            Spacer()
-
             Text("有効な項目のうち原文に現れるものが訳に渡されます。")
                 .font(.system(size: Design.Font.caption))
                 .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, Design.Space.l)
         .padding(.vertical, Design.Space.m)
+    }
+
+    private func addNewEntry() {
+        guard !newSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.addGlossaryEntry(source: newSource, target: newTarget)
+        newSource = ""
+        newTarget = ""
     }
 
     // MARK: table
@@ -82,6 +89,12 @@ struct ManagerGlossaryView: View {
         List(selection: $model.selectedGlossary) {
             ForEach(model.glossary) { entry in
                 row(entry)
+                    .listRowInsets(EdgeInsets(
+                        top: 2,
+                        leading: Design.Space.l,
+                        bottom: 2,
+                        trailing: Design.Space.l
+                    ))
                     .tag(entry.persistentModelID)
             }
             .onMove { indices, destination in
@@ -93,7 +106,7 @@ struct ManagerGlossaryView: View {
     }
 
     private func row(_ entry: GlossaryEntry) -> some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .center, spacing: Design.Space.m) {
             Toggle("", isOn: Binding(
                 get: { entry.enabled },
                 set: { model.setGlossaryEnabled(entry, $0) }
@@ -116,7 +129,7 @@ struct ManagerGlossaryView: View {
             .textFieldStyle(.plain)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 1)
+        .padding(.vertical, 2)
     }
 
     // MARK: toolbar

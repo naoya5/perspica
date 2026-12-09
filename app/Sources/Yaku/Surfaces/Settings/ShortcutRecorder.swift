@@ -49,7 +49,7 @@ struct ShortcutRecorder: NSViewRepresentable {
         override var canBecomeKeyView: Bool { true }
         override var focusRingMaskBounds: NSRect { bounds }
         override func drawFocusRingMask() {
-            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6).fill()
         }
 
         override func accessibilityPerformPress() -> Bool {
@@ -58,17 +58,19 @@ struct ShortcutRecorder: NSViewRepresentable {
             return true
         }
 
-        override var intrinsicContentSize: NSSize { NSSize(width: 130, height: 22) }
+        override var intrinsicContentSize: NSSize { NSSize(width: 136, height: 24) }
 
         override func draw(_ dirtyRect: NSRect) {
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+            let warned = conflicted || registrationFailed
+            let lineWidth: CGFloat = (warned || isRecording) ? 1.5 : 1.0
+            let inset = lineWidth / 2
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), xRadius: 6, yRadius: 6)
             (isRecording ? NSColor.controlAccentColor.withAlphaComponent(0.12) : NSColor.controlBackgroundColor).setFill()
             path.fill()
-            let warned = conflicted || registrationFailed
             let strokeColor: NSColor = warned ? .systemRed
                 : (isRecording ? .controlAccentColor : .separatorColor)
             strokeColor.setStroke()
-            path.lineWidth = warned || isRecording ? 1.5 : 1
+            path.lineWidth = lineWidth
             path.stroke()
 
             let text: String
@@ -86,8 +88,8 @@ struct ShortcutRecorder: NSViewRepresentable {
             ]
             let size = (text as NSString).size(withAttributes: attributes)
             let origin = NSPoint(
-                x: (bounds.width - size.width) / 2,
-                y: (bounds.height - size.height) / 2
+                x: floor((bounds.width - size.width) / 2),
+                y: floor((bounds.height - size.height) / 2)
             )
             (text as NSString).draw(at: origin, withAttributes: attributes)
         }
@@ -153,21 +155,21 @@ struct ShortcutRow: View {
     var registrationFailed: Bool = false
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 1) {
+        HStack(alignment: .center, spacing: Design.Space.s) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(.system(size: Design.Font.body))
                 if registrationFailed {
                     Text("他のアプリが使っています")
-                        .font(.system(size: 11))
+                        .font(.system(size: Design.Font.caption))
                         .foregroundStyle(.red)
                 } else {
                     Text(help)
-                        .font(.system(size: 11))
+                        .font(.system(size: Design.Font.caption))
                         .foregroundStyle(.secondary)
                 }
             }
-            Spacer()
+            Spacer(minLength: Design.Space.s)
             ShortcutRecorder(
                 accessibleName: "\(title)のショートカット",
                 shortcut: current,
@@ -176,11 +178,13 @@ struct ShortcutRow: View {
                 onChange: { set($0) },
                 onClear: { set(nil) }
             )
-            .frame(width: 130, height: 22)
+            .frame(width: 136, height: 24)
             Button {
                 set(defaultShortcut)
             } label: {
                 Image(systemName: "arrow.counterclockwise")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
             }
             .buttonStyle(.borderless)
             .help("既定に戻す")
