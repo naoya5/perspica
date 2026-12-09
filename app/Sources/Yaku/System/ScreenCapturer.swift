@@ -66,15 +66,20 @@ enum ScreenCapturer {
         let filter = SCContentFilter(display: display, excludingWindows: ownWindows)
 
         let displayBounds = CGDisplayBounds(display.displayID)
+        let captureRect = clamped.intersection(displayBounds)
+        guard !captureRect.isNull, captureRect.width >= 2, captureRect.height >= 2 else {
+            throw CaptureError.tooSmall
+        }
+
         let configuration = SCStreamConfiguration()
         configuration.sourceRect = CGRect(
-            x: clamped.minX - displayBounds.minX,
-            y: clamped.minY - displayBounds.minY,
-            width: clamped.width,
-            height: clamped.height
+            x: captureRect.minX - displayBounds.minX,
+            y: captureRect.minY - displayBounds.minY,
+            width: captureRect.width,
+            height: captureRect.height
         )
-        configuration.width = max(1, Int((clamped.width * scale).rounded()))
-        configuration.height = max(1, Int((clamped.height * scale).rounded()))
+        configuration.width = max(1, Int((captureRect.width * scale).rounded()))
+        configuration.height = max(1, Int((captureRect.height * scale).rounded()))
         configuration.showsCursor = false
         configuration.captureResolution = .best
 
@@ -83,9 +88,12 @@ enum ScreenCapturer {
                 contentFilter: filter,
                 configuration: configuration
             )
-            AppLog.write("overlay: captured \(Int(clamped.width))x\(Int(clamped.height))pt "
-                + "→ \(image.width)x\(image.height)px scale=\(scale) display=\(display.displayID)")
-            return Capture(image: image, rect: clamped, scale: scale, screen: screen)
+            let effectiveScale = captureRect.width > 0
+                ? CGFloat(image.width) / captureRect.width
+                : scale
+            AppLog.write("overlay: captured \(Int(captureRect.width))x\(Int(captureRect.height))pt "
+                + "→ \(image.width)x\(image.height)px scale=\(effectiveScale) display=\(display.displayID)")
+            return Capture(image: image, rect: captureRect, scale: effectiveScale, screen: screen)
         } catch {
             throw CaptureError.failed("\(error)")
         }

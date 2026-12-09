@@ -22,7 +22,8 @@ struct SelectionCapture {
 }
 
 /// Reads the selection from the frontmost app: first through the accessibility
-/// API, then with a synthetic ⌘C and a clipboard restore (SPEC 10).
+/// API (direct selected text, range+value, or WebKit text-marker range), then
+/// with a synthetic ⌘C and a clipboard restore (SPEC 10).
 @MainActor
 enum SelectionReader {
     static let contextRadius = 200
@@ -38,11 +39,15 @@ enum SelectionReader {
         }
 
         let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-        let windowTitle = focusedWindowTitle(for: focused)
 
-        if let text = selectedText(of: focused), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let (bounds, boundsSource) = selectionAnchor(of: focused)
-            let context = contextText(of: focused, frontApp: frontApp, windowTitle: windowTitle)
+        // Accessibility API fast path: try direct selected text, then range +
+        // value, then text-marker range (WebKit / Electron) before paying for a
+        // synthetic ⌘C clipboard round-trip.
+        let cachedRange = selectedRange(of: focused)
+        if let text = accessibleSelectedText(of: focused, range: cachedRange) {
+            let windowTitle = focusedWindowTitle(for: focused)
+            let (bounds, boundsSource) = selectionAnchor(of: focused, range: cachedRange)
+            let context = contextText(of: focused, range: cachedRange, frontApp: frontApp, windowTitle: windowTitle)
             AppLog.write("selection: accessibility read \(text.count) chars "
                 + "bounds=\(String(describing: bounds)) from=\(boundsSource)")
             return SelectionCapture(
@@ -60,7 +65,8 @@ enum SelectionReader {
         // SPEC 10: fall back to ⌘C, wait at most 150ms for the pasteboard to
         // change, then put the old contents back.
         if let text = copyFallback(from: focused) {
-            let context = contextText(of: focused, frontApp: frontApp, windowTitle: windowTitle)
+            let windowTitle = focusedWindowTitle(for: focused)
+            let context = contextText(of: focused, range: cachedRange, frontApp: frontApp, windowTitle: windowTitle)
             AppLog.write("selection: ⌘C fallback read \(text.count) chars")
             return SelectionCapture(
                 text: text,
@@ -119,9 +125,47 @@ enum SelectionReader {
         return (value as! AXUIElement)
     }
 
+    private static func accessibleSelectedText(of element: AXUIElement, range: CFRange?) -> String? {
+        if let text = selectedText(of: element),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        if let range, range.length > 0, let full = valueText(of: element) {
+            let ns = full as NSString
+            let loc = max(0, min(range.location, ns.length))
+            let len = max(0, min(range.length, ns.length - loc))
+            if len > 0 {
+                let slice = ns.substring(with: NSRange(location: loc, length: len))
+                if !slice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return slice
+                }
+            }
+        }
+        if let markerText = textMarkerString(of: element),
+           !markerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return markerText
+        }
+        return nil
+    }
+
     private static func selectedText(of element: AXUIElement) -> String? {
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &value)
+        guard result == .success, let text = value as? String else { return nil }
+        return text
+    }
+
+    private static func textMarkerString(of element: AXUIElement) -> String? {
+        var range: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &range) == .success,
+              let range else { return nil }
+        var value: CFTypeRef?
+        let result = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            "AXStringForTextMarkerRange" as CFString,
+            range,
+            &value
+        )
         guard result == .success, let text = value as? String else { return nil }
         return text
     }
@@ -135,8 +179,8 @@ enum SelectionReader {
         return range
     }
 
-    private static func selectedBounds(of element: AXUIElement) -> CGRect? {
-        guard let range = selectedRange(of: element) else { return nil }
+    private static func selectedBounds(of element: AXUIElement, range: CFRange?) -> CGRect? {
+        guard let range = range ?? selectedRange(of: element) else { return nil }
         var mutableRange = range
         guard let rangeValue = withUnsafePointer(to: &mutableRange, { AXValueCreate(.cfRange, $0) }) else {
             return nil
@@ -158,8 +202,8 @@ enum SelectionReader {
     /// app reports one. Safari and other WebKit views answer the text-marker
     /// attributes instead of `kAXBoundsForRange`; when neither works the mouse
     /// is used, which has just made the selection in most cases.
-    private static func selectionAnchor(of element: AXUIElement) -> (CGRect?, String) {
-        if let rect = usable(selectedBounds(of: element)) { return (rect, "range") }
+    private static func selectionAnchor(of element: AXUIElement, range: CFRange?) -> (CGRect?, String) {
+        if let rect = usable(selectedBounds(of: element, range: range)) { return (rect, "range") }
         var current: AXUIElement? = element
         for _ in 0..<8 {
             guard let candidate = current else { break }
@@ -173,7 +217,9 @@ enum SelectionReader {
     /// says nothing about where the reader is looking.
     private static func usable(_ rect: CGRect?) -> CGRect? {
         guard let rect, rect.width >= 1, rect.height >= 1 else { return nil }
-        let screenHeight = NSScreen.screens.map(\.frame.height).max() ?? 0
+        let screenHeight = ScreenGeometry.screen(containingCGRect: rect)?.frame.height
+            ?? NSScreen.screens.map(\.frame.height).max()
+            ?? 0
         return rect.height > screenHeight * 0.6 ? nil : rect
     }
 
@@ -210,18 +256,33 @@ enum SelectionReader {
     /// SPEC 5.3: password fields are never read. AppKit reports them by
     /// role; web views and many other apps report a text field whose
     /// subrole is `AXSecureTextField`, so both are checked.
-    /// The focused element can be a piece inside the field (a web view's
-    /// inner editor), so a few ancestors are checked too.
+    /// Fetches role, subrole, and parent in a single batched AX IPC call per
+    /// ancestor level to minimize selection-capture latency.
     private static func isSecure(_ element: AXUIElement) -> Bool {
         let secure = kAXSecureTextFieldSubrole as String
+        let attrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute] as CFArray
         var current: AXUIElement? = element
         for _ in 0..<4 {
             guard let candidate = current else { return false }
-            if stringAttribute(kAXRoleAttribute, of: candidate) == secure
-                || stringAttribute(kAXSubroleAttribute, of: candidate) == secure {
-                return true
+            var values: CFArray?
+            if AXUIElementCopyMultipleAttributeValues(candidate, attrs, [], &values) == .success,
+               let array = values as? [AnyObject], array.count == 3 {
+                if (array[0] as? String) == secure || (array[1] as? String) == secure {
+                    return true
+                }
+                let parentRef = array[2]
+                if CFGetTypeID(parentRef) == AXUIElementGetTypeID() {
+                    current = (parentRef as! AXUIElement)
+                } else {
+                    return false
+                }
+            } else {
+                if stringAttribute(kAXRoleAttribute, of: candidate) == secure
+                    || stringAttribute(kAXSubroleAttribute, of: candidate) == secure {
+                    return true
+                }
+                current = parent(of: candidate)
             }
-            current = parent(of: candidate)
         }
         return false
     }
@@ -255,12 +316,17 @@ enum SelectionReader {
 
     /// The front app, the window title and 200 characters either side of the
     /// selection, when the element exposes its whole text.
-    private static func contextText(of element: AXUIElement, frontApp: String, windowTitle: String) -> String? {
+    private static func contextText(
+        of element: AXUIElement,
+        range: CFRange?,
+        frontApp: String,
+        windowTitle: String
+    ) -> String? {
         var parts: [String] = []
         if !frontApp.isEmpty { parts.append(frontApp) }
         if !windowTitle.isEmpty { parts.append(windowTitle) }
 
-        if let range = selectedRange(of: element), let full = valueText(of: element) {
+        if let range = range ?? selectedRange(of: element), let full = valueText(of: element) {
             let text = full as NSString
             let location = max(0, min(range.location, text.length))
             let length = max(0, min(range.length, text.length - location))
@@ -295,13 +361,17 @@ enum SelectionReader {
               sendCommand(keyCode: 0x08) else { return nil } // C
 
         var changed = false
-        let deadline = Date().addingTimeInterval(0.15)
-        while Date() < deadline {
+        let started = CFAbsoluteTimeGetCurrent()
+        let deadline = started + 0.15
+        while CFAbsoluteTimeGetCurrent() < deadline {
             if pasteboard.changeCount != before {
                 changed = true
                 break
             }
-            usleep(8_000)
+            // Poll aggressively at 1ms for the first 20ms (when most native
+            // apps respond), then back off to 3ms up to the 150ms budget.
+            let elapsed = CFAbsoluteTimeGetCurrent() - started
+            usleep(elapsed < 0.02 ? 1_000 : 3_000)
         }
 
         var text: String?
@@ -338,18 +408,43 @@ enum SelectionReader {
             AppLog.write("replace: could not post ⌘V")
             return false
         }
-        // Give the target app a moment to read the pasteboard before the old
-        // contents go back.
-        usleep(120_000)
-        let after = valueText(of: element)
-        let rangeAfter = selectedRange(of: element)
+
+        // Poll for a visible change instead of blindly sleeping 120ms, while
+        // still giving slow apps the full 120ms window to read the pasteboard.
+        let canObserveChange = before != nil || rangeBefore != nil
+        var changed: Bool?
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.12
+        if canObserveChange {
+            while CFAbsoluteTimeGetCurrent() < deadline {
+                usleep(8_000)
+                let after = valueText(of: element)
+                let rangeAfter = selectedRange(of: element)
+                if let before, let after, before != after {
+                    changed = true
+                    break
+                }
+                if let rangeBefore, let rangeAfter,
+                   rangeBefore.location != rangeAfter.location || rangeBefore.length != rangeAfter.length {
+                    changed = true
+                    break
+                }
+            }
+            if changed == nil {
+                let after = valueText(of: element)
+                let rangeAfter = selectedRange(of: element)
+                if let before, let after { changed = before != after }
+                if changed != true, let rangeBefore, let rangeAfter {
+                    changed = rangeBefore.location != rangeAfter.location || rangeBefore.length != rangeAfter.length
+                }
+            } else {
+                // Brief grace period before restoring the previous pasteboard.
+                usleep(12_000)
+            }
+        } else {
+            usleep(120_000)
+        }
         restore(pasteboard, items: saved)
 
-        var changed: Bool?
-        if let before, let after { changed = before != after }
-        if changed != true, let rangeBefore, let rangeAfter {
-            changed = rangeBefore.location != rangeAfter.location || rangeBefore.length != rangeAfter.length
-        }
         guard let changed else {
             AppLog.write("replace: ⌘V sent but the field exposes nothing to confirm it; not reported as replaced")
             return false
@@ -395,10 +490,11 @@ enum SelectionReader {
 
     /// The mouse position converted into the same coordinate space as
     /// accessibility bounds, for when the selection has no rectangle.
+    /// Uses the primary display height so multi-display setups align accurately.
     private static func mouseLocationInAXCoordinates() -> CGRect? {
-        guard let screen = NSScreen.screens.first else { return nil }
+        let primaryHeight = ScreenGeometry.primaryHeight
+        guard primaryHeight > 0 else { return nil }
         let mouse = NSEvent.mouseLocation
-        let y = screen.frame.maxY - mouse.y
-        return CGRect(x: mouse.x, y: y, width: 1, height: 1)
+        return CGRect(x: mouse.x, y: primaryHeight - mouse.y, width: 1, height: 1)
     }
 }

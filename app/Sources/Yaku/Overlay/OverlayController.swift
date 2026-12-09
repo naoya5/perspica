@@ -23,6 +23,7 @@ final class OverlayController {
     private var captureTask: Task<Void, Never>?
     private var captureGeneration = 0
     private var captureRight: CGFloat = 0
+    private var displayScale: CGFloat = 1
     private var translationAllowed = true
     private var readingComplete = false
     private var retryBlocks: [OCRBlock] = []
@@ -274,15 +275,19 @@ final class OverlayController {
         let windowSize = window?.frame.size ?? capture.screen.frame.size
         model.windowHeight = windowSize.height
         model.windowWidth = windowSize.width
+        displayScale = max(1, capture.screen.backingScaleFactor)
         // `windowRect` measures from the screen's bottom left. The real window
         // covers the screen, but the demo window is shrunk to the picture at
         // the screen's top, so the frames are moved into the window's own space.
         let windowOffset = window.map {
             CGPoint(x: $0.frame.minX - capture.screen.frame.minX, y: $0.frame.minY - capture.screen.frame.minY)
         } ?? .zero
+        let imageSize = CGSize(width: image.width, height: image.height)
         captureRight = ScreenGeometry.windowRect(
-            forPixelRect: CGRect(x: 0, y: 0, width: image.width, height: image.height),
-            capture: capture.rect, scale: capture.scale, screen: capture.screen
+            forPixelRect: CGRect(origin: .zero, size: imageSize),
+            imageSize: imageSize,
+            capture: capture.rect,
+            screen: capture.screen
         ).maxX - windowOffset.x
         // The page's usual line height, so a heading can be told from body text
         // when the weight is measured (`OverlayEmphasis`). It comes from the
@@ -291,11 +296,12 @@ final class OverlayController {
         let measured = blocks.map { Self.measuredLineHeight(of: $0, readings: readings, fallback: $0.lineHeight) }
         let sortedHeights = measured.map(\.pixels).sorted()
         let medianLineHeight = sortedHeights.isEmpty ? 0 : sortedHeights[sortedHeights.count / 2]
+        let ringWidth = max(OverlayBackground.ringWidth, OverlayBackground.ringWidth * capture.scale)
         let buildStarted = CFAbsoluteTimeGetCurrent()
         let appearances = try await Self.background {
             blocks.enumerated().map { index, block in
                 Self.appearance(block, pixels: pixels, lineHeight: measured[index].pixels,
-                                medianLineHeight: medianLineHeight)
+                                medianLineHeight: medianLineHeight, ringWidth: ringWidth)
             }
         }
         try Task.checkCancellation()
@@ -322,7 +328,8 @@ final class OverlayController {
         // The first block's translation is what the reader waits for; the
         // measurement of "reading to everything drawn" starts here.
         retryBlocks = blocks
-        if translationAllowed { translator.start(blocks: blocks) }
+        let priorityOrder = OverlayReadingOrder.prioritizedIndexes(for: blocks)
+        if translationAllowed { translator.start(blocks: blocks, priorityOrder: priorityOrder) }
         guard !neededEarlyRecovery else { return }
 
         // The tiled pass, which is what finds small text such as a sidebar's.
@@ -353,10 +360,11 @@ final class OverlayController {
         let addedAppearances = try await Self.background {
             additions.enumerated().map { index, block in
                 Self.appearance(block, pixels: pixels, lineHeight: addedReadings[index].pixels,
-                                medianLineHeight: medianLineHeight)
+                                medianLineHeight: medianLineHeight, ringWidth: ringWidth)
             }
         }
         try Task.checkCancellation()
+        let previousWidenLimits = Dictionary(uniqueKeysWithValues: model.blocks.map { ($0.id, $0.widenTo) })
         let firstNewIndex = model.blocks.count
         for (offset, block) in additions.enumerated() {
             let reading = addedReadings[offset]
@@ -374,8 +382,9 @@ final class OverlayController {
         }
         updateWidenLimits()
         updateHitRects()
-        // A newly recovered neighbor can narrow an already translated block.
-        for block in model.blocks where block.hasTranslation {
+        // Only re-layout already-translated blocks whose widening room actually
+        // changed due to a newly recovered neighbor.
+        for block in model.blocks where block.hasTranslation && previousWidenLimits[block.id] != block.widenTo {
             try Task.checkCancellation()
             await apply(block.translation ?? "", to: block.id)
         }
@@ -393,12 +402,14 @@ final class OverlayController {
         capture: ScreenCapturer.Capture,
         windowOffset: CGPoint
     ) -> CGRect {
-        ScreenGeometry.windowRect(
+        let imageSize = CGSize(width: capture.image.width, height: capture.image.height)
+        let raw = ScreenGeometry.windowRect(
             forPixelRect: block.rect,
+            imageSize: imageSize,
             capture: capture.rect,
-            scale: capture.scale,
             screen: capture.screen
         ).offsetBy(dx: -windowOffset.x, dy: -windowOffset.y)
+        return OverlayGeometry.snapToPixelGrid(raw, scale: capture.screen.backingScaleFactor)
     }
 
     /// One recognised block placed on the overlay, with its colours, its fitted
@@ -410,9 +421,13 @@ final class OverlayController {
     }
 
     nonisolated private static func appearance(
-        _ block: OCRBlock, pixels: PixelImage, lineHeight: CGFloat, medianLineHeight: CGFloat
+        _ block: OCRBlock,
+        pixels: PixelImage,
+        lineHeight: CGFloat,
+        medianLineHeight: CGFloat,
+        ringWidth: CGFloat = OverlayBackground.ringWidth
     ) -> Appearance {
-        let background = OverlayBackground.color(in: pixels, around: block.rect)
+        let background = OverlayBackground.color(in: pixels, around: block.rect, ringWidth: ringWidth)
         return Appearance(
             background: background,
             textColor: OverlayBackground.textColor(in: pixels, block: block.rect, background: background),
@@ -885,15 +900,36 @@ final class OverlayController {
         }
     }
 
-    /// The rects the container lets clicks through in: every block that has a
-    /// translation, plus the band.
+    /// Resolves non-overlapping, clamped, pixel-snapped frames for every
+    /// translated block and updates the AppKit hit-test regions to match 1:1.
     private func updateHitRects() {
-        var rects = model.blocks.filter(\.hasTranslation).map { block in
-            let width = block.layout?.width ?? block.frame.width
-            return OverlayGeometry.hitRect(
-                frame: block.frame, width: width,
-                height: max(block.lineHeight, block.layout?.textHeight ?? 0)
+        let translated = model.blocks.filter(\.hasTranslation)
+        let inputs = translated.map { block in
+            OverlayGeometry.PlacementInput(
+                id: block.id,
+                frame: block.frame,
+                width: block.layout?.width ?? block.frame.width,
+                height: max(block.frame.height, block.layout?.textHeight ?? block.lineHeight)
             )
+        }
+        let windowBounds = CGRect(x: 0, y: 0, width: model.windowWidth, height: model.windowHeight)
+        let placements = OverlayGeometry.resolvePlacements(
+            inputs,
+            in: windowBounds,
+            scale: displayScale
+        )
+        var rects: [CGRect] = []
+        rects.reserveCapacity(translated.count + 1)
+        for index in model.blocks.indices {
+            let id = model.blocks[index].id
+            if let placed = placements[id] {
+                if model.blocks[index].resolvedFrame != placed {
+                    model.blocks[index].resolvedFrame = placed
+                }
+                rects.append(placed.insetBy(dx: -4, dy: -2))
+            } else if model.blocks[index].resolvedFrame != nil {
+                model.blocks[index].resolvedFrame = nil
+            }
         }
         if model.windowHeight > 0 {
             let band = OverlayModel.bandRect(windowSize: CGSize(width: model.windowWidth, height: model.windowHeight))

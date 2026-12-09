@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import YakuCore
 
 /// The three coordinate systems the overlay touches, and the conversions
 /// between them.
@@ -19,26 +20,28 @@ enum ScreenGeometry {
     /// The conversion is its own inverse: both systems have the same width and
     /// the same x, and the y is mirrored about the primary display.
     static func appKitRect(fromCG rect: CGRect) -> CGRect {
-        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+        OverlayGeometry.appKitRect(fromCG: rect, primaryHeight: primaryHeight)
     }
 
     static func cgRect(fromAppKit rect: CGRect) -> CGRect {
-        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+        OverlayGeometry.cgRect(fromAppKit: rect, primaryHeight: primaryHeight)
     }
 
     /// A screen's frame in CoreGraphics coordinates.
     static func cgRect(for screen: NSScreen) -> CGRect {
-        CGRect(
-            x: screen.frame.minX,
-            y: primaryHeight - screen.frame.maxY,
-            width: screen.frame.width,
-            height: screen.frame.height
-        )
+        OverlayGeometry.cgRect(fromAppKit: screen.frame, primaryHeight: primaryHeight)
     }
 
+    /// Picks the screen with the largest overlap with `rect` (avoiding picking
+    /// the wrong display when a window touches a display seam).
     static func screen(containingCGRect rect: CGRect) -> NSScreen? {
+        let screens = NSScreen.screens
         let appKit = appKitRect(fromCG: rect)
-        return NSScreen.screens.first { $0.frame.intersects(appKit) }
+        guard let index = OverlayGeometry.selectDisplayIndex(
+            forAppKitRect: appKit,
+            screens: screens.map(\.frame)
+        ) else { return nil }
+        return screens[index]
     }
 
     static func screen(containingCGPoint point: CGPoint) -> NSScreen? {
@@ -52,26 +55,37 @@ enum ScreenGeometry {
         return (screen.deviceDescription[key] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
     }
 
-    /// Where a block from the captured image sits in the overlay window, whose
-    /// frame is the whole screen.
-    ///
-    /// `capture` is the captured region in CoreGraphics points; `pixelRect` is
-    /// the block inside the image, with the origin at its top left.
+    /// Where a block from the captured image sits in the overlay window, using
+    /// the image's actual pixel dimensions so Retina and non-integer scaling
+    /// never accumulate rounding drift.
+    static func windowRect(
+        forPixelRect pixelRect: CGRect,
+        imageSize: CGSize,
+        capture: CGRect,
+        screen: NSScreen
+    ) -> CGRect {
+        OverlayGeometry.windowRect(
+            forPixelRect: pixelRect,
+            imageSize: imageSize,
+            captureCG: capture,
+            screenAppKit: screen.frame,
+            primaryHeight: primaryHeight
+        )
+    }
+
+    /// Fallback overload using a uniform scale factor.
     static func windowRect(
         forPixelRect pixelRect: CGRect,
         capture: CGRect,
         scale: CGFloat,
         screen: NSScreen
     ) -> CGRect {
-        let appKitCapture = appKitRect(fromCG: capture)
-        let x = appKitCapture.minX - screen.frame.minX + pixelRect.minX / scale
-        let bottom = appKitCapture.minY - screen.frame.minY
-        let heightPoints = appKitCapture.height - pixelRect.maxY / scale
-        return CGRect(
-            x: x,
-            y: bottom + heightPoints,
-            width: pixelRect.width / scale,
-            height: pixelRect.height / scale
+        let factor = scale > 0 ? scale : 1
+        return windowRect(
+            forPixelRect: pixelRect,
+            imageSize: CGSize(width: capture.width * factor, height: capture.height * factor),
+            capture: capture,
+            screen: screen
         )
     }
 }

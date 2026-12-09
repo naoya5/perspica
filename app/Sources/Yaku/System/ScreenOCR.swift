@@ -62,10 +62,12 @@ enum ScreenOCR {
             for worker in 0..<workerCount {
                 group.addTask(priority: .userInitiated) {
                     var lines: [OCRLine] = []
+                    let imageBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
                     for index in stride(from: worker, to: tiles.count, by: workerCount) {
                         try Task.checkCancellation()
-                        let tile = tiles[index]
-                        guard let piece = image.cropping(to: tile) else { continue }
+                        let tile = tiles[index].integral.intersection(imageBounds)
+                        guard !tile.isNull, tile.width >= 1, tile.height >= 1,
+                              let piece = image.cropping(to: tile) else { continue }
                         lines += try recognize(in: piece, language: requested, offset: tile.origin)
                     }
                     return lines
@@ -111,13 +113,18 @@ enum ScreenOCR {
         var lines: [OCRLine] = []
         for observation in request.results ?? [] {
             guard let candidate = observation.topCandidates(1).first else { continue }
-            let box = observation.boundingBox
+            let raw = observation.boundingBox
+            let minX = min(max(raw.minX, 0), 1)
+            let minY = min(max(raw.minY, 0), 1)
+            let maxX = min(max(raw.maxX, minX), 1)
+            let maxY = min(max(raw.maxY, minY), 1)
             let rect = CGRect(
-                x: box.minX * width + offset.x,
-                y: (1 - box.maxY) * height + offset.y,
-                width: box.width * width,
-                height: box.height * height
+                x: minX * width + offset.x,
+                y: (1 - maxY) * height + offset.y,
+                width: (maxX - minX) * width,
+                height: (maxY - minY) * height
             )
+            guard rect.width > 0, rect.height > 0 else { continue }
             lines.append(OCRLine(
                 text: candidate.string,
                 rect: rect,

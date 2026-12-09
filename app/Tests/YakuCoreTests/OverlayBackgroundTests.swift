@@ -139,4 +139,26 @@ struct OverlayBackgroundTests {
         #expect(colour.green == 0)
         #expect(colour.blue == 0.5)
     }
+
+    @Test("WCAG contrast ratio guards readability on colored and mid-tone backgrounds")
+    func wcagContrastFallback() {
+        #expect(RGBColor.black.wcagContrastRatio(with: .white) > 20.9)
+        // Medium blue background with low-WCAG light blue text falls back to white/black.
+        let bg = RGBColor(red: 0.25, green: 0.45, blue: 0.75)
+        let weakInk = RGBColor(red: 0.6, green: 0.75, blue: 0.92)
+        let block = CGRect(x: 20, y: 20, width: 60, height: 20)
+        let page = image(width: 100, height: 60, background: bg, ink: [(block, weakInk)])
+        let sampledBg = OverlayBackground.color(in: page, around: block)
+        let text = OverlayBackground.textColor(in: page, block: block, background: sampledBg)
+        #expect(text.wcagContrastRatio(with: sampledBg) >= OverlayBackground.minimumWCAGContrast)
+    }
+
+    @Test("wider ring width on Retina avoids dark halos immediately adjacent to text")
+    func retinaRingWidth() {
+        let block = CGRect(x: 40, y: 40, width: 80, height: 20)
+        let halo = block.insetBy(dx: -1, dy: -1)
+        let page = image(width: 160, height: 100, background: white, ink: [(halo, black)])
+        let background = OverlayBackground.color(in: page, around: block, ringWidth: 6)
+        #expect(background.luminance > 0.9)
+    }
 }

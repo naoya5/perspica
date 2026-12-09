@@ -53,6 +53,29 @@ struct OCRTilingTests {
         #expect(merged.contains { $0.text == "General" })
         #expect(!merged.contains { $0.text == "identical layers." })
     }
+
+    @Test("seam clipped fragments across overlapping tiles are collapsed regardless of order")
+    func seamFragmentCollapse() {
+        let full = OCRLine(text: "Settings and Privacy", rect: CGRect(x: 1100, y: 200, width: 200, height: 20), confidence: 0.92)
+        let clipped = OCRLine(text: "Privacy", rect: CGRect(x: 1220, y: 200, width: 78, height: 20), confidence: 0.95)
+        // Clipped fragment arrives before full line.
+        let mergedA = OCRTiling.merge([[clipped], [full]])
+        #expect(mergedA.count == 1)
+        #expect(mergedA[0].text == "Settings and Privacy")
+        // Full line arrives before clipped fragment.
+        let mergedB = OCRTiling.merge([[full], [clipped]])
+        #expect(mergedB.count == 1)
+        #expect(mergedB[0].text == "Settings and Privacy")
+    }
+
+    @Test("near-duplicate seam readings with punctuation variance collapse into one")
+    func seamNearDuplicateCollapse() {
+        let a = OCRLine(text: "Notifications", rect: CGRect(x: 1150, y: 120, width: 110, height: 18), confidence: 0.85)
+        let b = OCRLine(text: "Notifications.", rect: CGRect(x: 1151, y: 120, width: 112, height: 18), confidence: 0.95)
+        let merged = OCRTiling.merge([[a], [b]])
+        #expect(merged.count == 1)
+        #expect(merged[0].confidence == 0.95)
+    }
 }
 
 // MARK: - reading order
@@ -61,6 +84,19 @@ struct OCRTilingTests {
 struct OverlayReadingOrderTests {
     private func block(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat = 300, height: CGFloat = 20) -> OCRBlock {
         OCRBlock(lines: [OCRLine(text: text, rect: CGRect(x: x, y: y, width: width, height: height), confidence: 1)])
+    }
+
+    @Test("center/gaze priority schedules middle blocks ahead of far corners")
+    func centerPriorityOrder() {
+        let blocks = [
+            block("top-left", x: 0, y: 0, width: 100, height: 20),
+            block("middle", x: 450, y: 400, width: 100, height: 20),
+            block("bottom-right", x: 900, y: 800, width: 100, height: 20),
+        ]
+        let order = OverlayReadingOrder.prioritizedIndexes(for: blocks)
+        #expect(order.first == 1)
+        #expect(order.count == 3)
+        #expect(Set(order) == Set([0, 1, 2]))
     }
 
     @Test("a two column page reads column by column")

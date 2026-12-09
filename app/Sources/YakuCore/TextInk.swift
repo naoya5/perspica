@@ -82,13 +82,23 @@ public enum TextInk {
         let y1 = min(image.height - 1, Int(rect.maxY.rounded(.up)))
         guard x1 > x0, y1 > y0 else { return nil }
 
+        let imgWidth = image.width
+        let pixels = image.pixels
+        @inline(__always)
+        func lum(_ x: Int, _ y: Int) -> Double {
+            let offset = (y * imgWidth + x) * 4
+            return (0.2126 * Double(pixels[offset])
+                + 0.7152 * Double(pixels[offset + 1])
+                + 0.0722 * Double(pixels[offset + 2])) / 255
+        }
+
         // The line's background is the median luminance of its box; the ink is
         // whatever sits away from it (`isInk`).
         var luminances: [Double] = []
         luminances.reserveCapacity((x1 - x0 + 1) * (y1 - y0 + 1) / 4)
         for y in stride(from: y0, through: y1, by: 2) {
             for x in stride(from: x0, through: x1, by: 2) {
-                luminances.append(image.luminance(x: x, y: y))
+                luminances.append(lum(x, y))
             }
         }
         guard !luminances.isEmpty else { return nil }
@@ -105,7 +115,7 @@ public enum TextInk {
         for y in y0...y1 {
             var ink = 0
             for x in x0...x1 {
-                if isInk(image.luminance(x: x, y: y), background: background) { ink += 1 }
+                if isInk(lum(x, y), background: background) { ink += 1 }
             }
             profile.append(Double(ink) / Double(columns))
         }
@@ -220,11 +230,21 @@ public enum TextInk {
         let y1 = min(image.height - 1, Int(rect.maxY.rounded(.up)))
         guard x1 > x0, y1 > y0 else { return nil }
 
+        let imgWidth = image.width
+        let pixels = image.pixels
+        @inline(__always)
+        func lum(_ x: Int, _ y: Int) -> Double {
+            let offset = (y * imgWidth + x) * 4
+            return (0.2126 * Double(pixels[offset])
+                + 0.7152 * Double(pixels[offset + 1])
+                + 0.0722 * Double(pixels[offset + 2])) / 255
+        }
+
         var luminances: [Double] = []
         luminances.reserveCapacity((x1 - x0 + 1) * (y1 - y0 + 1) / 4)
         for y in stride(from: y0, through: y1, by: 2) {
             for x in stride(from: x0, through: x1, by: 2) {
-                luminances.append(image.luminance(x: x, y: y))
+                luminances.append(lum(x, y))
             }
         }
         guard !luminances.isEmpty else { return nil }
@@ -234,11 +254,14 @@ public enum TextInk {
         var first = -1
         var last = -1
         for x in x0...x1 {
-            var ink = 0
+            var hasInk = false
             for y in y0...y1 {
-                if isInk(image.luminance(x: x, y: y), background: background) { ink += 1 }
+                if isInk(lum(x, y), background: background) {
+                    hasInk = true
+                    break
+                }
             }
-            if ink > 0 {
+            if hasInk {
                 if first < 0 { first = x }
                 last = x
             }

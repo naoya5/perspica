@@ -40,6 +40,9 @@ struct OverlayBlock: Identifiable, Sendable {
     var translation: String?
     /// How the translation was sized to the block, decided with the translation.
     var layout: OverlayTextLayout?
+    /// Final collision-free, bounds-clamped, pixel-snapped content frame in
+    /// AppKit window coordinates.
+    var resolvedFrame: CGRect?
 
     /// The colour the backing is painted with, as a SwiftUI `Color`.
     var hasTranslation: Bool { !(translation ?? "").isEmpty }
