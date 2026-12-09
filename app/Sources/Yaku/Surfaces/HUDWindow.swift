@@ -79,6 +79,9 @@ final class HUDController {
 
     /// Called when the HUD asks for the panel to open.
     var onOpenPanel: (() -> Void)?
+    /// Called whenever the HUD's visibility changes, so global monitors can be
+    /// detached while idle.
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     private let coordinator: TranslationCoordinator
     private var window: HUDWindow?
@@ -163,10 +166,12 @@ final class HUDController {
         noticeTask = nil
         guard model.isVisible else { return }
         model.isVisible = false
+        model.textContentHeight = 0
         window?.ignoresMouseEvents = true
         window?.resignKey()
         capture = nil
         coordinator.dismissHUD()
+        onVisibilityChanged?(false)
         AppLog.write("hud hide (\(reason))")
     }
 
@@ -197,6 +202,7 @@ final class HUDController {
         model.isVisible = true
         window.ignoresMouseEvents = false
         window.makeKeyAndOrderFront(nil)
+        onVisibilityChanged?(true)
     }
 
     private func makeWindowIfNeeded() -> HUDWindow {
@@ -245,7 +251,9 @@ final class HUDController {
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                self.position()
+                if self.model.isVisible {
+                    self.position()
+                }
                 self.observeHeight()
             }
         }
@@ -253,14 +261,15 @@ final class HUDController {
 
     private func position() {
         guard let window, let anchor else { return }
+        guard let screen = screen(containing: anchor) ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let height = model.contentHeight
-        let screen = screen(containing: anchor) ?? NSScreen.main ?? NSScreen.screens[0]
-        let shapeTop = shapeTop(anchor: anchor, height: height, screen: screen)
-        let wantedX = anchor.midX - HUDLayout.width / 2
-        let shapeX = min(
-            max(wantedX, screen.frame.minX + HUDLayout.screenEdgeInset),
-            screen.frame.maxX - HUDLayout.screenEdgeInset - HUDLayout.width
-        )
+        let visible = screen.visibleFrame
+        let appKitAnchor = ScreenGeometry.appKitRect(fromCG: anchor)
+        let shapeTop = shapeTop(appKitAnchor: appKitAnchor, height: height, visible: visible)
+        let wantedX = appKitAnchor.midX - HUDLayout.width / 2
+        let minX = visible.minX + HUDLayout.screenEdgeInset
+        let maxX = max(minX, visible.maxX - HUDLayout.screenEdgeInset - HUDLayout.width)
+        let shapeX = min(max(wantedX, minX), maxX)
         let origin = CGPoint(
             x: shapeX - HUDLayout.shadowMargin,
             y: shapeTop - HUDLayout.windowHeight
@@ -272,37 +281,56 @@ final class HUDController {
         ))
     }
 
-    /// SPEC 4.3: below the selection, or above it when there is no room.
-    private func shapeTop(anchor: CGRect, height: CGFloat, screen: NSScreen) -> CGFloat {
-        let primary = primaryScreenHeight()
-        let selectionBottom = primary - anchor.maxY
-        let below = selectionBottom - HUDLayout.gap
-        let minimum = screen.frame.minY + HUDLayout.screenEdgeInset
-        if below - height >= minimum { return below }
+    /// SPEC 4.3: below the selection, or above it when there is no room,
+    /// always staying inside `visible` (avoiding menu bar, notch, and Dock).
+    private func shapeTop(appKitAnchor: CGRect, height: CGFloat, visible: CGRect) -> CGFloat {
+        let minBottom = visible.minY + HUDLayout.screenEdgeInset
+        let maxTop = visible.maxY - HUDLayout.screenEdgeInset
+        let minTop = min(maxTop, minBottom + height)
 
-        let selectionTop = primary - anchor.minY
-        let above = selectionTop + HUDLayout.gap + height
-        return min(above, screen.frame.maxY - HUDLayout.screenEdgeInset)
+        let below = appKitAnchor.minY - HUDLayout.gap
+        if below - height >= minBottom {
+            return min(max(below, minTop), maxTop)
+        }
+
+        let above = appKitAnchor.maxY + HUDLayout.gap + height
+        if above <= maxTop {
+            return max(above, minTop)
+        }
+
+        // Neither side fits cleanly; pick whichever side has more space and clamp.
+        let roomBelow = appKitAnchor.minY - minBottom
+        let roomAbove = maxTop - appKitAnchor.maxY
+        let preferred = roomAbove >= roomBelow ? above : below
+        return min(max(preferred, minTop), maxTop)
     }
 
     private func screen(containing anchor: CGRect) -> NSScreen? {
-        let primary = primaryScreenHeight()
-        let rect = CGRect(
+        let normalized = CGRect(
             x: anchor.minX,
-            y: primary - anchor.maxY,
+            y: anchor.minY,
             width: max(anchor.width, 1),
             height: max(anchor.height, 1)
         )
-        return NSScreen.screens.first { $0.frame.intersects(rect) }
+        if let matched = ScreenGeometry.screen(containingCGRect: normalized) {
+            return matched
+        }
+        // Fallback for boundary points: pick the nearest display to the anchor center.
+        let center = ScreenGeometry.appKitRect(fromCG: normalized)
+        let point = CGPoint(x: center.midX, y: center.midY)
+        return NSScreen.screens.min { lhs, rhs in
+            squaredDistance(from: point, to: lhs.frame) < squaredDistance(from: point, to: rhs.frame)
+        }
     }
 
-    private func primaryScreenHeight() -> CGFloat {
-        let primary = NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.screens.first
-        return primary?.frame.height ?? 0
+    private func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
     }
 
     private func mouseAnchor() -> CGRect {
-        let primary = primaryScreenHeight()
+        let primary = ScreenGeometry.primaryHeight
         let mouse = NSEvent.mouseLocation
         return CGRect(x: mouse.x, y: primary - mouse.y, width: 1, height: 1)
     }

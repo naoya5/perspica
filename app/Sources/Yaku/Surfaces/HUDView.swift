@@ -61,8 +61,11 @@ struct HUDView: View {
             model.contentHeight = desiredHeight
         }
         .onChange(of: desiredHeight) { _, new in
-            if reduceMotion { model.contentHeight = new }
-            else { withAnimation(.easeOut(duration: 0.16)) { model.contentHeight = new } }
+            if coordinator.hud.phase == .translating || reduceMotion {
+                model.contentHeight = new
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) { model.contentHeight = new }
+            }
         }
         .copiedMark(count: coordinator.hud.copyCount, copied: $copied)
     }
@@ -88,12 +91,28 @@ struct HUDView: View {
 
     private var desiredHeight: CGFloat {
         let height: CGFloat
-        if model.notice != nil {
-            height = 24 + HUDLayout.innerPadding * 2
+        if let notice = model.notice {
+            // Leave room for the settings button when permission is needed so
+            // wrapped two-line notices are never clipped.
+            let buttonReserve: CGFloat = notice == .permissionNeeded ? 140 : 0
+            let textHeight = TextMetrics.height(
+                notice.message,
+                width: max(HUDLayout.contentWidth - buttonReserve, 120),
+                size: 13,
+                lineSpacing: 0
+            )
+            height = max(textHeight, 24) + HUDLayout.innerPadding * 2
         } else {
             switch coordinator.hud.phase {
-            case .failed:
-                height = 64 + HUDLayout.footerHeight + HUDLayout.innerPadding * 2
+            case .failed(let failure):
+                let messageHeight = TextMetrics.height(
+                    failure.message,
+                    width: max(HUDLayout.contentWidth - 21, 120),
+                    size: 13,
+                    lineSpacing: 0
+                )
+                let errorBody = max(messageHeight + 8 + 22, 52)
+                height = errorBody + HUDLayout.footerHeight + HUDLayout.innerPadding * 2
             default:
                 let wanted = model.textContentHeight + HUDLayout.footerHeight + HUDLayout.innerPadding * 2
                 height = min(
@@ -164,7 +183,9 @@ struct HUDView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .id("translation")
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                model.textContentHeight = height
+                                if abs(model.textContentHeight - height) > 0.5 {
+                                    model.textContentHeight = height
+                                }
                             }
                     }
                     .defaultScrollAnchor(.top)
@@ -180,8 +201,9 @@ struct HUDView: View {
         }
         .padding(.horizontal, HUDLayout.innerPadding)
         .padding(.top, HUDLayout.innerPadding)
+        .padding(.bottom, 8)
         .frame(
-            height: max(model.contentHeight - HUDLayout.footerHeight - HUDLayout.innerPadding, 0),
+            height: max(model.contentHeight - HUDLayout.footerHeight - 6, 0),
             alignment: .top
         )
     }
@@ -191,6 +213,7 @@ struct HUDView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 13))
                 .foregroundStyle(.red)
+                .padding(.top, 1)
             VStack(alignment: .leading, spacing: 8) {
                 Text(failure.message)
                     .font(.system(size: 13))
@@ -219,6 +242,8 @@ struct HUDView: View {
             Text("\(LanguageCatalog.name(for: coordinator.hud.sourceLanguage)) → \(LanguageCatalog.name(for: coordinator.hud.targetLanguage))")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .accessibilityLabel(
                     "\(LanguageCatalog.name(for: coordinator.hud.sourceLanguage)) から "
                     + "\(LanguageCatalog.name(for: coordinator.hud.targetLanguage)) へ"
@@ -239,6 +264,7 @@ struct HUDView: View {
         }
         .padding(.horizontal, HUDLayout.innerPadding)
         .frame(height: HUDLayout.footerHeight)
+        .padding(.bottom, 6)
     }
 
     private func footerButton(

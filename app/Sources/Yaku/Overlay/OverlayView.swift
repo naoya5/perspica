@@ -314,7 +314,7 @@ private struct OverlayBlockView: View {
         // never clipped.
         let height = showSource
             ? max(block.frame.height, block.lineHeight)
-            : max(displayFrame.height, block.layout?.textHeight ?? 0)
+            : (block.resolvedFrame != nil ? displayFrame.height : max(displayFrame.height, block.layout?.textHeight ?? 0))
         Text(text)
             .font(.system(size: fontSize, weight: block.isBold ? .bold : .regular))
             .foregroundStyle(block.textColor.color)

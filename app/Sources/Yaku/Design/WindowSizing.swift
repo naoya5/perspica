@@ -58,6 +58,11 @@ struct SettingsWindowSizer: NSViewRepresentable {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay, execute: work)
     }
 
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.pending?.cancel()
+        coordinator.pending = nil
+    }
+
     private static func apply(to window: NSWindow, contentHeight: CGFloat, width: CGFloat,
                               animated: Bool) {
         // The chrome is drawn over the content, so it is added to the content
@@ -65,8 +70,17 @@ struct SettingsWindowSizer: NSViewRepresentable {
         let chrome = window.contentView?.safeAreaInsets.top ?? 0
         var frame = window.frame
         frame.size = NSSize(width: width, height: contentHeight + chrome)
-        // Grow downward: the titlebar stays put and the bottom edge moves.
+        // Grow downward: the titlebar stays put and the bottom edge moves,
+        // clamped inside the screen's visible frame so taller tabs stay on screen.
         frame.origin.y = window.frame.maxY - frame.size.height
+        if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            if frame.minY < visible.minY {
+                frame.origin.y = visible.minY
+            }
+            if frame.maxY > visible.maxY {
+                frame.origin.y = max(visible.minY, visible.maxY - frame.size.height)
+            }
+        }
         window.setFrame(frame, display: true, animate: animated)
         AppLog.write(String(
             format: "settings: window %.0fx%.0f for content %.0f (chrome %.0f, animated %@)",

@@ -30,6 +30,7 @@ struct OverlayPickerView: View {
             capsule
         }
         .frame(width: model.screenSize.width, height: model.screenSize.height, alignment: .top)
+        .ignoresSafeArea()
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .global)
         } action: { frame in
@@ -116,6 +117,8 @@ final class OverlayPickerController {
     private var screen: NSScreen?
     private var monitors: [Any] = []
     private var dragOrigin: CGPoint?
+    private var lastWindowLookupTime: CFAbsoluteTime = 0
+    private var lastWindowLookupPoint: CGPoint = .zero
 
     var isVisible: Bool { model.screenSize != .zero && window?.isVisible == true }
 
@@ -217,7 +220,8 @@ final class OverlayPickerController {
 
     private func handleMouse(_ event: NSEvent) {
         guard let window else { return }
-        let point = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let globalMouse = NSEvent.mouseLocation
+        let point = window.convertPoint(fromScreen: globalMouse)
         model.cursor = point
 
         if event.type == .leftMouseDragged, let origin = dragOrigin {
@@ -225,7 +229,16 @@ final class OverlayPickerController {
             return
         }
         if model.mode == .window {
-            model.windowRect = findWindow(under: NSEvent.mouseLocation)
+            let now = CFAbsoluteTimeGetCurrent()
+            let dx = abs(globalMouse.x - lastWindowLookupPoint.x)
+            let dy = abs(globalMouse.y - lastWindowLookupPoint.y)
+            guard now - lastWindowLookupTime >= 0.03 || (dx < 2 && dy < 2 && lastWindowLookupTime == 0) else {
+                return
+            }
+            guard dx >= 2 || dy >= 2 || lastWindowLookupTime == 0 else { return }
+            lastWindowLookupTime = now
+            lastWindowLookupPoint = globalMouse
+            model.windowRect = findWindow(under: globalMouse)
         }
     }
 
@@ -280,7 +293,11 @@ final class OverlayPickerController {
         }
         // 1/2/3 pick a mode, so the capsule is reachable from the keyboard too.
         switch event.charactersIgnoringModifiers {
-        case "1": model.mode = .window; model.dragRect = nil; return true
+        case "1":
+            model.mode = .window
+            model.dragRect = nil
+            model.windowRect = findWindow(under: NSEvent.mouseLocation)
+            return true
         case "2": model.mode = .region; return true
         case "3": model.mode = .fullScreen; return true
         default: return false
@@ -303,14 +320,17 @@ final class OverlayPickerController {
         return CGPoint(x: appKitGlobal.x - screen.frame.minX, y: appKitGlobal.y - screen.frame.minY)
     }
 
-    /// The window under a global AppKit point, in the picker's own coordinates.
+    /// The window under a global AppKit point, in the picker's own coordinates,
+    /// clamped to the active display so cross-monitor windows stay aligned.
     private func findWindow(under appKitGlobal: CGPoint) -> CGRect? {
+        guard let screen else { return nil }
         let cgPoint = CGPoint(x: appKitGlobal.x, y: ScreenGeometry.primaryHeight - appKitGlobal.y)
         guard let cgRect = OverlayWindowFinder.window(under: cgPoint) else { return nil }
-        let appKit = ScreenGeometry.appKitRect(fromCG: cgRect)
+        let appKit = ScreenGeometry.appKitRect(fromCG: cgRect).intersection(screen.frame)
+        guard !appKit.isNull, appKit.width >= 2, appKit.height >= 2 else { return nil }
         return CGRect(
-            x: appKit.minX - (screen?.frame.minX ?? 0),
-            y: appKit.minY - (screen?.frame.minY ?? 0),
+            x: appKit.minX - screen.frame.minX,
+            y: appKit.minY - screen.frame.minY,
             width: appKit.width,
             height: appKit.height
         )

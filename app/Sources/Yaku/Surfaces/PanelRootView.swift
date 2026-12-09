@@ -223,6 +223,7 @@ struct PanelRootView: View {
             Text(title)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+                .fixedSize()
                 .padding(.horizontal, 8)
                 .frame(height: 20)
                 .contentShape(.capsule)
@@ -256,18 +257,19 @@ struct PanelRootView: View {
         if coordinator.panel.sourceText.isEmpty { return PanelLayout.emptySourceHeight }
         // Measuring the field's own frame would feed the constraint back into
         // itself, so the text is measured directly and clamped to 1...6 lines.
-        let line = max(TextMetrics.lineHeight(
-            size: PanelLayout.sourceFontSize,
-            lineSpacing: PanelLayout.sourceLineSpacing
-        ), 1)
         let measured = TextMetrics.height(
             coordinator.panel.sourceText,
             width: PanelLayout.contentWidth,
             size: PanelLayout.sourceFontSize,
             lineSpacing: PanelLayout.sourceLineSpacing
         )
-        let lines = min(max(Int(ceil(measured / line)), 1), 6)
-        return CGFloat(lines) * line + 16
+        let minTextHeight = TextMetrics.singleLineHeight(size: PanelLayout.sourceFontSize)
+        let maxTextHeight = TextMetrics.maxHeight(
+            lines: 6,
+            size: PanelLayout.sourceFontSize,
+            lineSpacing: PanelLayout.sourceLineSpacing
+        )
+        return min(max(measured, minTextHeight), maxTextHeight) + 16
     }
 
     private var translationHeight: CGFloat {
@@ -276,10 +278,16 @@ struct PanelRootView: View {
             return 0
         case .preparing:
             return PanelLayout.minimumTranslationHeight
-        case .failed:
-            // Just the message and its buttons; the error state must not leave
-            // a wide empty face below them.
-            return 62
+        case .failed(let failure):
+            // Measure the error message so neither 1-line nor wrapped errors
+            // clip the action buttons or leave excess blank space.
+            let messageHeight = TextMetrics.height(
+                failure.message,
+                width: max(PanelLayout.contentWidth - 21, 120),
+                size: 13,
+                lineSpacing: 0
+            )
+            return max(messageHeight + 10 + 22 + 16, 68)
         case .translating:
             // The panel keeps one height while the translation streams and
             // fits the finished text when it lands. Growing it as text arrived
@@ -291,7 +299,9 @@ struct PanelRootView: View {
             return min(max(wanted, PanelLayout.minimumTranslationHeight),
                        max(availableTranslationHeight, PanelLayout.minimumTranslationHeight))
         case .done:
-            let wanted = translationContentHeight + 16
+            // 16pt vertical padding plus 4pt descender/CJK line-fragment slack
+            // so finished text does not clip or show a stray scrollbar.
+            let wanted = translationContentHeight + 20
             return min(max(wanted, PanelLayout.minimumTranslationHeight),
                        max(availableTranslationHeight, PanelLayout.minimumTranslationHeight))
         }
@@ -370,11 +380,14 @@ struct PanelRootView: View {
             Text(languageMenuTitle)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .contentShape(.rect)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(-1)
         .help("訳す言語を選ぶ")
         .focusable()
         .accessibilityLabel("言語 \(LanguageCatalog.name(for: coordinator.panel.targetLanguage))")
@@ -486,10 +499,11 @@ struct PanelRootView: View {
         )
         .textFieldStyle(.plain)
         .font(.system(size: PanelLayout.sourceFontSize))
+        .lineSpacing(PanelLayout.sourceLineSpacing)
         .lineLimit(1...6)
         .focused($sourceFocused)
         .padding(.horizontal, PanelLayout.innerPadding)
-        .padding(.top, 8)
+        .padding(.vertical, 8)
         .frame(height: sourceFieldHeight, alignment: .top)
         .accessibilityLabel("訳したい文")
     }
@@ -566,6 +580,7 @@ struct PanelRootView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 13))
                 .foregroundStyle(.red)
+                .padding(.top, 1)
             VStack(alignment: .leading, spacing: 10) {
                 Text(failure.message)
                     .font(.system(size: 13))
@@ -624,6 +639,8 @@ struct PanelRootView: View {
                         elapsed, coordinator.modelDisplayName))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .animation(.snappy(duration: 0.25), value: elapsed)

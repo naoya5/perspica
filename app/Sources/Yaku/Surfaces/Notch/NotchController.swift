@@ -20,7 +20,7 @@ final class NotchHostingView: NSHostingView<NotchRootView> {
     var onDrop: ((URL) -> Void)?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let superview else { return nil }
+        guard let superview, let model, model.state != .closed else { return nil }
         let local = convert(point, from: superview)
         return shapeRect().contains(local) ? super.hitTest(point) : nil
     }
@@ -88,11 +88,17 @@ final class NotchController {
     private var hosting: NotchHostingView?
     private var screen: NSScreen?
     private var monitors: [Any] = []
+    private var screenObserver: NSObjectProtocol?
+    private var isForced = false
     private var elapsedTimer: Timer?
 
     /// The display with a notch, if there is one.
     static func notchScreen() -> NSScreen? {
-        NSScreen.screens.first { $0.safeAreaInsets.top > 0 && $0.auxiliaryTopLeftArea != nil }
+        NSScreen.screens.first {
+            $0.safeAreaInsets.top > 0
+                && $0.auxiliaryTopLeftArea != nil
+                && $0.auxiliaryTopRightArea != nil
+        }
     }
 
     /// Creates the window when the setting is on and a notch exists (SPEC 4.5:
@@ -105,8 +111,13 @@ final class NotchController {
             AppLog.write("notch: not used (setting is off)")
             return
         }
-        guard panel == nil else { return }
-        guard let screen = Self.notchScreen() ?? (force ? NSScreen.main : nil) else {
+        isForced = force
+        installScreenObserverIfNeeded()
+        guard panel == nil else {
+            refreshScreenPlacement()
+            return
+        }
+        guard let screen = Self.notchScreen() ?? (force ? (NSScreen.main ?? NSScreen.screens.first) : nil) else {
             AppLog.write("notch: not used (no notch on any display)")
             return
         }
@@ -158,30 +169,78 @@ final class NotchController {
     func tearDown() {
         for monitor in monitors { NSEvent.removeMonitor(monitor) }
         monitors = []
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
         elapsedTimer?.invalidate()
         elapsedTimer = nil
         panel?.orderOut(nil)
         panel = nil
         hosting = nil
+        screen = nil
+        isForced = false
     }
 
     // MARK: geometry
 
     private static let windowSize = CGSize(width: 640, height: 520)
 
+    private func installScreenObserverIfNeeded() {
+        guard screenObserver == nil else { return }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshScreenPlacement()
+            }
+        }
+    }
+
+    private func refreshScreenPlacement() {
+        let resolved = Self.notchScreen() ?? (isForced ? (NSScreen.main ?? NSScreen.screens.first) : nil)
+        guard let resolved else {
+            screen = nil
+            panel?.orderOut(nil)
+            return
+        }
+        screen = resolved
+        configureNotchSize(on: resolved)
+        if panel == nil {
+            setUp(enabled: true, force: isForced)
+            return
+        }
+        position()
+        panel?.orderFrontRegardless()
+    }
+
     private func configureNotchSize(on screen: NSScreen) {
         if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-            let width = screen.frame.width - left.width - right.width
-            model.notchSize = CGSize(width: max(120, width), height: max(24, screen.safeAreaInsets.top))
+            let width = right.minX - left.maxX
+            let height = screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : left.height
+            model.notchSize = CGSize(width: max(120, width), height: max(24, height))
+        } else {
+            let height = screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : 32
+            model.notchSize = CGSize(width: 180, height: max(24, height))
         }
+    }
+
+    private func notchCenterX(on screen: NSScreen) -> CGFloat {
+        if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            return (left.maxX + right.minX) / 2
+        }
+        return screen.frame.midX
     }
 
     private func position() {
         guard let panel, let screen else { return }
         let size = Self.windowSize
+        let centerX = notchCenterX(on: screen)
         panel.setFrame(
             CGRect(
-                x: screen.frame.midX - size.width / 2,
+                x: centerX - size.width / 2,
                 y: screen.frame.maxY - size.height,
                 width: size.width,
                 height: size.height
@@ -193,8 +252,9 @@ final class NotchController {
     private func islandRect() -> CGRect {
         guard let screen else { return .zero }
         let size = model.islandSize
+        let centerX = notchCenterX(on: screen)
         return CGRect(
-            x: screen.frame.midX - size.width / 2,
+            x: centerX - size.width / 2,
             y: screen.frame.maxY - size.height,
             width: size.width,
             height: size.height
@@ -203,7 +263,8 @@ final class NotchController {
 
     private func dropZone() -> CGRect {
         guard let screen else { return .zero }
-        return CGRect(x: screen.frame.midX - 250, y: screen.frame.maxY - 80, width: 500, height: 80)
+        let centerX = notchCenterX(on: screen)
+        return CGRect(x: centerX - 250, y: screen.frame.maxY - 80, width: 500, height: 80)
     }
 
     // MARK: monitors
@@ -265,6 +326,7 @@ final class NotchController {
     }
 
     private func updateDrag() {
+        guard screen != nil, model.state == .closed || model.state == .drop else { return }
         let point = NSEvent.mouseLocation
         guard dropZone().contains(point) else {
             if model.state == .drop { model.dragLeftZone() }

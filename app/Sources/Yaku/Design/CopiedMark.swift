@@ -24,6 +24,7 @@ private struct CopiedMark: ViewModifier {
                 withAnimation(.snappy(duration: 0.25)) { copied = true }
             }
             .task(id: count) {
+                guard count > 0 else { return }
                 do {
                     try await Task.sleep(for: .seconds(1.2))
                 } catch {

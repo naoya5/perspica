@@ -17,6 +17,7 @@ struct NotchRootView: View {
             island
         }
         .frame(width: 640, height: 520, alignment: .top)
+        .ignoresSafeArea()
     }
 
     private var spring: Animation {
@@ -46,7 +47,8 @@ struct NotchRootView: View {
                     NotchBottomEdge(
                         width: size.width,
                         height: size.height,
-                        cornerRadius: model.cornerRadius
+                        cornerRadius: model.cornerRadius,
+                        earRadius: model.earRadius
                     )
                     .stroke(Color.white.opacity(0.08), lineWidth: 1)
                     .allowsHitTesting(false)
@@ -105,7 +107,8 @@ struct NotchRootView: View {
                     .foregroundStyle(Color.white.opacity(0.45))
             }
         }
-        .padding(16)
+        .padding(.horizontal, max(16, model.earRadius + 8))
+        .padding(.vertical, 16)
         .scaleEffect(model.dropHover && !AppearanceOverrides.reduceMotion ? 1.02 : 1.0)
         .animation(spring, value: model.dropHover)
         .frame(width: model.islandSize.width, height: model.islandSize.height)
@@ -142,7 +145,7 @@ struct NotchRootView: View {
                 .contentTransition(.numericText())
                 .foregroundStyle(Color.white.opacity(0.85))
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, model.earRadius + 10)
         .frame(width: model.islandSize.width, height: model.islandSize.height)
     }
 
@@ -200,7 +203,7 @@ struct NotchRootView: View {
                     .foregroundStyle(Color.white.opacity(0.85))
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, model.earRadius + 10)
         .frame(width: model.islandSize.width, height: model.islandSize.height)
     }
 

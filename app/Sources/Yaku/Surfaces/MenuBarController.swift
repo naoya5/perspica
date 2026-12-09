@@ -174,6 +174,7 @@ final class MenuBarController: NSObject {
 final class MenuBarBadgeView: NSView {
     var mode: MenuBarController.PDFBadge = .none {
         didSet {
+            guard mode != oldValue else { return }
             needsDisplay = true
             if case .none = mode { layer?.removeAllAnimations() }
         }

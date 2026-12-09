@@ -57,7 +57,8 @@ enum TextMetrics {
             .font: NSFont.systemFont(ofSize: size, weight: weight),
             .paragraphStyle: style,
         ]
-        let rect = (text as NSString).boundingRect(
+        let measuredText = text.hasSuffix("\n") ? text + " " : text
+        let rect = (measuredText as NSString).boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: attributes
@@ -65,7 +66,25 @@ enum TextMetrics {
         return ceil(rect.height)
     }
 
+    /// Single-line height covering both Latin and Japanese glyph metrics.
+    static func singleLineHeight(size: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
+        height("Agあ", width: 10_000, size: size, lineSpacing: 0, weight: weight)
+    }
+
+    /// Height of one line advance including `lineSpacing`.
     static func lineHeight(size: CGFloat, lineSpacing: CGFloat, weight: NSFont.Weight = .regular) -> CGFloat {
-        height("Ag", width: 10_000, size: size, lineSpacing: lineSpacing, weight: weight)
+        singleLineHeight(size: size, weight: weight) + lineSpacing
+    }
+
+    /// Exact height for `lines` wrapped lines with `lineSpacing` between them.
+    static func maxHeight(
+        lines: Int,
+        size: CGFloat,
+        lineSpacing: CGFloat,
+        weight: NSFont.Weight = .regular
+    ) -> CGFloat {
+        guard lines > 0 else { return 0 }
+        let single = singleLineHeight(size: size, weight: weight)
+        return CGFloat(lines) * single + CGFloat(lines - 1) * lineSpacing
     }
 }
