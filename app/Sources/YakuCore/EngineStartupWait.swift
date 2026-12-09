@@ -13,6 +13,7 @@ public enum EngineStartupWait {
     }
 
     public static let probeTimeout: TimeInterval = 1
+    public static let initialPollInterval: TimeInterval = 0.02
     public static let pollInterval: TimeInterval = 0.05
 
     public static func waitForReady(
@@ -24,6 +25,7 @@ public enum EngineStartupWait {
         onLoading: @Sendable () async -> Void = {}
     ) async -> Outcome {
         var loadingReported = false
+        var currentInterval = initialPollInterval
         while true {
             if Task.isCancelled { return .cancelled }
             let left = deadline.timeIntervalSince(await now())
@@ -39,7 +41,12 @@ public enum EngineStartupWait {
             if !(await isAlive()) { return .died }
             let remaining = deadline.timeIntervalSince(await now())
             guard remaining > 0 else { return .timedOut }
-            await sleep(min(pollInterval, remaining))
+            await sleep(min(currentInterval, remaining))
+            // Ramp quickly from 20ms to 50ms so warm/fast starts finish sooner
+            // while long model loads stay light on CPU.
+            if currentInterval < pollInterval {
+                currentInterval = min(pollInterval, currentInterval * 1.5)
+            }
         }
     }
 }

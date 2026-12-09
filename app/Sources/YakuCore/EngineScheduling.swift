@@ -44,9 +44,50 @@ public actor EngineSlots {
         let continuation: CheckedContinuation<Ticket, Error>
     }
 
+    /// Per-priority FIFO queue with O(1) amortized pop-front.
+    private struct Queue {
+        private var items: [Waiter] = []
+        private var head: Int = 0
+
+        var count: Int { items.count - head }
+        var isEmpty: Bool { head >= items.count }
+
+        mutating func append(_ waiter: Waiter) {
+            items.append(waiter)
+        }
+
+        mutating func popFirst() -> Waiter? {
+            guard head < items.count else { return nil }
+            let waiter = items[head]
+            head += 1
+            if head == items.count {
+                items.removeAll(keepingCapacity: true)
+                head = 0
+            } else if head >= 32 && head * 2 >= items.count {
+                items.removeFirst(head)
+                head = 0
+            }
+            return waiter
+        }
+
+        mutating func remove(id: UInt64) -> Waiter? {
+            for index in head..<items.count where items[index].id == id {
+                let waiter = items.remove(at: index)
+                if head >= items.count {
+                    items.removeAll(keepingCapacity: true)
+                    head = 0
+                }
+                return waiter
+            }
+            return nil
+        }
+    }
+
     public let capacity: Int
     private var running: Set<UInt64> = []
-    private var waiters: [Waiter] = []
+    private var pdfWaiters = Queue()
+    private var screenWaiters = Queue()
+    private var interactiveWaiters = Queue()
     private var nextID: UInt64 = 0
 
     public init(capacity: Int = 4) {
@@ -54,9 +95,22 @@ public actor EngineSlots {
     }
 
     public var inFlight: Int { running.count }
-    public var waiting: Int { waiters.count }
+    public var waiting: Int { pdfWaiters.count + screenWaiters.count + interactiveWaiters.count }
+
     public func waitingCount(_ priority: EnginePriority) -> Int {
-        waiters.filter { $0.priority == priority }.count
+        switch priority {
+        case .pdf: pdfWaiters.count
+        case .screen: screenWaiters.count
+        case .interactive: interactiveWaiters.count
+        }
+    }
+
+    private func hasWaiter(atLeast priority: EnginePriority) -> Bool {
+        switch priority {
+        case .interactive: !interactiveWaiters.isEmpty
+        case .screen: !interactiveWaiters.isEmpty || !screenWaiters.isEmpty
+        case .pdf: !interactiveWaiters.isEmpty || !screenWaiters.isEmpty || !pdfWaiters.isEmpty
+        }
     }
 
     /// Waits for a slot. Throws `CancellationError` if the task is cancelled
@@ -65,7 +119,7 @@ public actor EngineSlots {
         nextID += 1
         let id = nextID
         if Task.isCancelled { throw CancellationError() }
-        if running.count < capacity, !waiters.contains(where: { $0.priority >= priority }) {
+        if running.count < capacity, !hasWaiter(atLeast: priority) {
             running.insert(id)
             return Ticket(id: id, priority: priority)
         }
@@ -74,10 +128,15 @@ public actor EngineSlots {
             // waiter is stored before `cancelWaiter` (a later actor job) can
             // look for it; a cancel that finds nothing came after the grant.
             try await withCheckedThrowingContinuation { continuation in
-                waiters.append(Waiter(id: id, priority: priority, continuation: continuation))
+                let waiter = Waiter(id: id, priority: priority, continuation: continuation)
+                switch priority {
+                case .pdf: pdfWaiters.append(waiter)
+                case .screen: screenWaiters.append(waiter)
+                case .interactive: interactiveWaiters.append(waiter)
+                }
             }
         } onCancel: {
-            Task { await self.cancelWaiter(id) }
+            Task { await self.cancelWaiter(id, priority: priority) }
         }
     }
 
@@ -86,21 +145,32 @@ public actor EngineSlots {
         grant()
     }
 
-    private func cancelWaiter(_ id: UInt64) {
-        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
-        let waiter = waiters.remove(at: index)
-        waiter.continuation.resume(throwing: CancellationError())
+    private func cancelWaiter(_ id: UInt64, priority: EnginePriority) {
+        let removed: Waiter?
+        switch priority {
+        case .pdf: removed = pdfWaiters.remove(id: id)
+        case .screen: removed = screenWaiters.remove(id: id)
+        case .interactive: removed = interactiveWaiters.remove(id: id)
+        }
+        removed?.continuation.resume(throwing: CancellationError())
     }
 
     private func grant() {
-        while running.count < capacity, !waiters.isEmpty {
-            var best = 0
-            for index in waiters.indices where waiters[index].priority > waiters[best].priority {
-                best = index
+        while running.count < capacity {
+            let next: Waiter?
+            if let waiter = interactiveWaiters.popFirst() {
+                next = waiter
+            } else if let waiter = screenWaiters.popFirst() {
+                next = waiter
+            } else if let waiter = pdfWaiters.popFirst() {
+                next = waiter
+            } else {
+                break
             }
-            let waiter = waiters.remove(at: best)
-            running.insert(waiter.id)
-            waiter.continuation.resume(returning: Ticket(id: waiter.id, priority: waiter.priority))
+            if let waiter = next {
+                running.insert(waiter.id)
+                waiter.continuation.resume(returning: Ticket(id: waiter.id, priority: waiter.priority))
+            }
         }
     }
 }

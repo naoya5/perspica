@@ -14,11 +14,6 @@ public enum CodeLikeText {
     /// The lower share that is enough when the text also contains a call.
     public static let callSymbolRatio = 0.1
 
-    private static let codeSymbols: Set<Character> = [
-        "=", "(", ")", "{", "}", "[", "]", ";", "<", ">", "\"", "`", "_", "\\", "|",
-        "#", "$", "@", "*", "&", "^", "~",
-    ]
-
     private static let assignment = try! NSRegularExpression(
         pattern: #"^[A-Za-z_][\w.\[\]]*\s*[:+\-*/]?=\s*\S"#
     )
@@ -27,38 +22,100 @@ public enum CodeLikeText {
         pattern: #"^[A-Za-z0-9_.\-/:]+$"#
     )
 
+    @inline(__always)
+    private static func isCodeSymbol(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3D, // =
+             0x28, // (
+             0x29, // )
+             0x7B, // {
+             0x7D, // }
+             0x5B, // [
+             0x5D, // ]
+             0x3B, // ;
+             0x3C, // <
+             0x3E, // >
+             0x22, // "
+             0x60, // `
+             0x5F, // _
+             0x5C, // \
+             0x7C, // |
+             0x23, // #
+             0x24, // $
+             0x40, // @
+             0x2A, // *
+             0x26, // &
+             0x5E, // ^
+             0x7E: // ~
+            return true
+        default:
+            return false
+        }
+    }
+
     public static func isCodeLike(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
+
+        // Single pass over scalars: detect alphabetic, CJK, whitespace, visible,
+        // and code symbol counts without allocating intermediate Strings.
+        var hasAlphabetic = false
+        var hasWhitespace = false
+        var hasUnderscore = false
+        var visibleCount = 0
+        var symbolCount = 0
+
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            // Prose in Japanese or Chinese is never treated as code.
+            if v >= 0x3040 && v <= 0x9FFF { return false }
+            if !hasAlphabetic && scalar.properties.isAlphabetic {
+                hasAlphabetic = true
+            }
+            if scalar.properties.isWhitespace {
+                hasWhitespace = true
+            } else {
+                visibleCount += 1
+                if v < 0x80 && isCodeSymbol(scalar) {
+                    symbolCount += 1
+                    if v == 0x5F { hasUnderscore = true }
+                }
+            }
+        }
+
         // Nothing to translate: brackets, commas and numbers only.
-        guard trimmed.unicodeScalars.contains(where: { $0.properties.isAlphabetic }) else { return true }
-        // Prose in Japanese or Chinese is never treated as code.
-        if trimmed.unicodeScalars.contains(where: { (0x3040...0x9FFF).contains($0.value) }) { return false }
+        guard hasAlphabetic else { return true }
+
+        let ratio = Double(symbolCount) / Double(max(visibleCount, 1))
+        if ratio >= symbolRatio { return true }
 
         let range = NSRange(trimmed.startIndex..., in: trimmed)
         if assignment.firstMatch(in: trimmed, range: range) != nil { return true }
 
-        let visible = trimmed.filter { !$0.isWhitespace }
-        let symbols = visible.filter { codeSymbols.contains($0) }.count
-        let ratio = Double(symbols) / Double(max(visible.count, 1))
-        if call.firstMatch(in: trimmed, range: range) != nil, ratio >= callSymbolRatio { return true }
+        if ratio >= callSymbolRatio, call.firstMatch(in: trimmed, range: range) != nil { return true }
 
-        if !trimmed.contains(where: \.isWhitespace),
-           identifierToken.firstMatch(in: trimmed, range: range) != nil,
-           trimmed.contains("_") || trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+        if !hasWhitespace,
+           (hasUnderscore || trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")),
+           identifierToken.firstMatch(in: trimmed, range: range) != nil {
             return true
         }
-        return ratio >= symbolRatio
+        return false
     }
 
     /// True when a translation only repeats the source (spacing and full-width
     /// punctuation aside), so drawing it would change nothing but the font.
     public static func isUnchanged(source: String, translation: String) -> Bool {
-        normalized(source) == normalized(translation)
+        if source == translation { return true }
+        return normalized(source) == normalized(translation)
     }
 
     private static func normalized(_ text: String) -> String {
         let folded = text.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? text
-        return String(folded.filter { !$0.isWhitespace && !"、。､｡,.".contains($0) }).lowercased()
+        var out = ""
+        out.reserveCapacity(folded.utf8.count)
+        for ch in folded where !ch.isWhitespace && !"、。､｡,.".contains(ch) {
+            out.append(ch)
+        }
+        return out.lowercased()
     }
 }

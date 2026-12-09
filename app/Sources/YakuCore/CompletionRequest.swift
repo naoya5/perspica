@@ -4,6 +4,25 @@ import Foundation
 /// other scalar (CJK, accented Latin, symbols) is counted as one.
 public enum TokenEstimator {
     public static func estimate(_ text: String) -> Int {
+        let counted = text.utf8.withContiguousStorageIfAvailable { buffer -> Int in
+            guard let base = buffer.baseAddress else { return 0 }
+            let count = buffer.count
+            var ascii = 0
+            var wide = 0
+            var i = 0
+            while i < count {
+                let b = base[i]
+                if b < 0x80 {
+                    ascii += 1
+                } else if b >= 0xC0 {
+                    // Lead byte of a multi-byte UTF-8 scalar (continuation bytes 0x80..<0xC0 are skipped).
+                    wide += 1
+                }
+                i += 1
+            }
+            return ascii / 4 + wide
+        }
+        if let counted { return counted }
         var ascii = 0
         var wide = 0
         for scalar in text.unicodeScalars {

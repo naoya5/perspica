@@ -582,7 +582,7 @@ final class TranslationCoordinator {
         let chunks = TextChunker.chunks(from: text)
         // SPEC 5.2: only the enabled glossary entries that appear in the source
         // are sent, and this applies to every entry point (panel, HUD, manager).
-        let glossary = GlossaryFilter.relevant(store.enabledGlossaryPairs(), in: text)
+        let glossary = store.enabledGlossaryIndex().relevant(in: text)
         let formValue: TranslationForm? = target == "ja" ? (surface == .manager ? managerForm : form) : nil
         let model = ModelStore.cacheKey()
 
@@ -626,7 +626,9 @@ final class TranslationCoordinator {
             guard currentID == id else { return }
 
             if !engine.isRunning {
-                mutate(surface) { $0.phase = .preparing }
+                mutate(surface) {
+                    if $0.phase != .preparing { $0.phase = .preparing }
+                }
             }
             guard await engine.ensureRunning() else {
                 guard currentID == id else { return }
@@ -636,7 +638,9 @@ final class TranslationCoordinator {
                 return
             }
             guard currentID == id else { return }
-            mutate(surface) { $0.phase = .translating }
+            mutate(surface) {
+                if $0.phase != .translating { $0.phase = .translating }
+            }
             engine.markUsed()
 
             do {
@@ -717,15 +721,19 @@ final class TranslationCoordinator {
         glossary: [GlossaryPair],
         started: CFAbsoluteTime
     ) async throws -> [HistoryPair] {
-        var finished: [String] = []
+        var finishedPrefix = ""
         var pairs: [HistoryPair] = []
+        pairs.reserveCapacity(chunks.count)
+        let isSingleChunk = chunks.count == 1
 
         for (index, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
 
             // The glossary was narrowed against the whole text; narrow it again
-            // per chunk so a chunk only carries the terms it contains.
-            let chunkGlossary = GlossaryFilter.relevant(glossary, in: chunk.text)
+            // per chunk only when there are multiple chunks.
+            let chunkGlossary = isSingleChunk
+                ? glossary
+                : GlossaryFilter.relevant(glossary, in: chunk.text)
             let request = PFML3.request(
                 source: chunk.text,
                 sourceLanguage: sourceLanguage,
@@ -739,7 +747,12 @@ final class TranslationCoordinator {
                 + "chars=\(chunk.text.count) history=\(min(pairs.count, PFML3.historyLimit)) "
                 + "glossary=\(chunkGlossary.count)")
 
+            if index > 0, chunk.startsParagraph {
+                finishedPrefix += "\n\n"
+            }
+
             var buffer = ""
+            buffer.reserveCapacity(max(64, chunk.text.utf8.count))
             // Published once per chunk so the log shows how long the first
             // character took (SPEC 14: PDF の処理中でも待たされないこと).
             var loggedFirstPiece = false
@@ -763,16 +776,21 @@ final class TranslationCoordinator {
                 let now = ContinuousClock.now
                 guard now - lastPublish >= Self.publishInterval else { continue }
                 lastPublish = now
-                let joined = TextChunker.join(finished + [buffer], chunks: chunks)
-                mutate(surface) { $0.translation = joined }
+                let joined = finishedPrefix.isEmpty ? buffer : (finishedPrefix + buffer)
+                mutate(surface) {
+                    if $0.translation != joined { $0.translation = joined }
+                }
             }
             // A cancelled task ends the stream without throwing, so without
             // this check the stale partial text would be published once more.
             try Task.checkCancellation()
             let cleaned = TranslationCleanup.clean(buffer)
-            finished.append(cleaned)
+            finishedPrefix += cleaned
             pairs.append(HistoryPair(source: chunk.text, target: cleaned))
-            mutate(surface) { $0.translation = TextChunker.join(finished, chunks: chunks) }
+            let completed = finishedPrefix
+            mutate(surface) {
+                if $0.translation != completed { $0.translation = completed }
+            }
         }
         return pairs
     }

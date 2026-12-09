@@ -40,9 +40,43 @@ public enum PFML3 {
     /// The maximum number of history pairs the prompt will carry.
     public static let historyLimit = 2
 
+    private static let plamoPrefixBytes: [UInt8] = Array("<|plamo:".utf8)
+
     /// Strips any `<|plamo:` prefix so source text can never inject a special token.
     public static func sanitize(_ text: String) -> String {
-        text.replacingOccurrences(of: "<|plamo:", with: "")
+        guard containsPlamoPrefix(text) else { return text }
+        return text.replacingOccurrences(of: "<|plamo:", with: "")
+    }
+
+    @inline(__always)
+    private static func containsPlamoPrefix(_ text: String) -> Bool {
+        let needle = plamoPrefixBytes
+        let needleCount = needle.count
+        guard text.utf8.count >= needleCount else { return false }
+        let fast = text.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            guard let base = buf.baseAddress else { return false }
+            let limit = buf.count - needleCount
+            var i = 0
+            while i <= limit {
+                guard let found = memchr(base.advanced(by: i), Int32(0x3C), limit - i + 1) else {
+                    return false
+                }
+                let pos = UnsafePointer(found.assumingMemoryBound(to: UInt8.self)) - base
+                if buf[pos + 1] == 0x7C &&
+                   buf[pos + 2] == 0x70 &&
+                   buf[pos + 3] == 0x6C &&
+                   buf[pos + 4] == 0x61 &&
+                   buf[pos + 5] == 0x6D &&
+                   buf[pos + 6] == 0x6F &&
+                   buf[pos + 7] == 0x3A {
+                    return true
+                }
+                i = pos + 1
+            }
+            return false
+        }
+        if let fast { return fast }
+        return text.contains("<|plamo:")
     }
 
     public static func prompt(
@@ -54,46 +88,76 @@ public enum PFML3 {
         history: [HistoryPair] = [],
         glossary: [GlossaryPair] = []
     ) -> String {
-        var out = dataset
-
-        if let context, !context.isEmpty {
-            out += "<|plamo:tag|>context<|plamo:msg|>" + sanitize(context)
+        var capacity = dataset.utf8.count + source.utf8.count + 128
+        if let context { capacity += context.utf8.count + 36 }
+        let recentHistory = history.suffix(historyLimit)
+        for pair in recentHistory {
+            capacity += pair.source.utf8.count + pair.target.utf8.count + 96
+        }
+        if !glossary.isEmpty {
+            capacity += 24
+            for pair in glossary {
+                capacity += pair.source.utf8.count + pair.target.utf8.count + 32
+            }
         }
 
-        for pair in history.suffix(historyLimit) {
-            out += inputElement(language: sourceLanguage, body: pair.source)
-            out += outputElement(language: targetLanguage, form: nil, body: pair.target)
+        var out = ""
+        out.reserveCapacity(capacity)
+        out += dataset
+
+        if let context, !context.isEmpty {
+            out += "<|plamo:tag|>context<|plamo:msg|>"
+            out += sanitize(context)
+        }
+
+        for pair in recentHistory {
+            appendInputElement(to: &out, language: sourceLanguage, body: pair.source)
+            appendOutputElement(to: &out, language: targetLanguage, form: nil, body: pair.target)
         }
 
         if !glossary.isEmpty {
             out += "<|plamo:tag|>glossary"
             for pair in glossary {
-                out += "<|plamo:index|>" + sanitize(pair.source)
-                out += "<|plamo:item|>" + sanitize(pair.target)
+                out += "<|plamo:index|>"
+                out += sanitize(pair.source)
+                out += "<|plamo:item|>"
+                out += sanitize(pair.target)
             }
         }
 
-        out += inputElement(language: sourceLanguage, body: source)
-        out += outputElement(language: targetLanguage, form: form, body: "")
+        appendInputElement(to: &out, language: sourceLanguage, body: source)
+        appendOutputElement(to: &out, language: targetLanguage, form: form, body: "")
         return out
     }
 
-    private static func inputElement(language: String?, body: String) -> String {
-        var element = "<|plamo:tag|>input"
+    private static func appendInputElement(to out: inout String, language: String?, body: String) {
+        out += "<|plamo:tag|>input"
         if let language, !language.isEmpty {
-            element += "<|plamo:key|>lang<|plamo:val|>" + language
+            out += "<|plamo:key|>lang<|plamo:val|>"
+            out += language
         }
-        element += "<|plamo:msg|>" + sanitize(body)
-        return element
+        out += "<|plamo:msg|>"
+        if !body.isEmpty {
+            out += sanitize(body)
+        }
     }
 
-    private static func outputElement(language: String, form: TranslationForm?, body: String) -> String {
-        var element = "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>" + language
+    private static func appendOutputElement(
+        to out: inout String,
+        language: String,
+        form: TranslationForm?,
+        body: String
+    ) {
+        out += "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>"
+        out += language
         // `form` only applies to Japanese output (model card: only with target_lang="ja").
         if let form, language == "ja" {
-            element += "<|plamo:key|>form<|plamo:val|>" + form.rawValue
+            out += "<|plamo:key|>form<|plamo:val|>"
+            out += form.rawValue
         }
-        element += "<|plamo:msg|>" + sanitize(body)
-        return element
+        out += "<|plamo:msg|>"
+        if !body.isEmpty {
+            out += sanitize(body)
+        }
     }
 }
