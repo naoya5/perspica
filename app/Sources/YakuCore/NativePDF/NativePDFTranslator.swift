@@ -52,17 +52,12 @@ public enum NativePDFTranslator {
         guard let document = CGPDFDocument(input as CFURL) else { throw Failure.unreadable }
         guard !document.isEncrypted else { throw Failure.encrypted }
 
-        // 1. Read every page we translate.
-        let textSource = PDFDocument(url: input)
-        var pages: [PageWork] = []
-        for index in 0..<document.numberOfPages where options.pages?.contains(index) ?? true {
-            try Task.checkCancellation()
-            guard let page = document.page(at: index + 1) else { continue }
-            pages.append(analyze(page, index: index, textSource: textSource?.page(at: index)))
-            progress(0.1 * Double(pages.count) / Double(max(document.numberOfPages, 1)), PDFStage.layout)
+        // 1. Read every page we translate, interpreting and analyzing layout in parallel.
+        var pages = try await analyzePages(in: document, input: input, selected: options.pages) { done, total in
+            progress(0.1 * Double(done) / Double(max(total, 1)), PDFStage.layout)
         }
 
-        // 2. Translate every paragraph that asks for it, a few at a time.
+        // 2. Translate every unique paragraph that asks for it, a few at a time.
         let jobs = pages.enumerated().flatMap { pageOffset, work in
             work.paragraphs.indices.filter { work.paragraphs[$0].translate }.map { (pageOffset, $0) }
         }
@@ -81,22 +76,41 @@ public enum NativePDFTranslator {
         // 3. Strip the text and compose the output.
         progress(0.9, PDFStage.writing)
         try Task.checkCancellation()
+        let needsFormulaSource = pages.contains { work in
+            work.pieces.values.contains { !$0.formulas.isEmpty }
+        }
         var backgroundEdits: [Int: [UInt8]] = [:]
         var formulaEdits: [Int: [UInt8]] = [:]
         var backgroundStreams: [UnsafeRawPointer: [UInt8]] = [:]
         var formulaStreams: [UnsafeRawPointer: [UInt8]] = [:]
         for work in pages {
-            let stripped = work.stripped()
+            let stripped = work.stripped(includeFormulas: needsFormulaSource)
             backgroundEdits[work.index] = stripped.background
-            formulaEdits[work.index] = stripped.formulas
-            // A form drawn on several pages is stripped by the last page that
-            // touches it. Its text is the same everywhere, so the result is too.
             backgroundStreams.merge(stripped.backgroundStreams) { $1 }
-            formulaStreams.merge(stripped.formulaStreams) { $1 }
+            if needsFormulaSource {
+                formulaEdits[work.index] = stripped.formulas
+                // A form drawn on several pages is stripped by the last page that
+                // touches it. Its text is the same everywhere, so the result is too.
+                formulaStreams.merge(stripped.formulaStreams) { $1 }
+            }
         }
-        guard let background = CGPDFDocument(CGDataProvider(data: try PDFRewriter.rewrite(document, replacements: backgroundEdits, streamReplacements: backgroundStreams) as CFData)!),
-              let formulaSource = CGPDFDocument(CGDataProvider(data: try PDFRewriter.rewrite(document, replacements: formulaEdits, streamReplacements: formulaStreams) as CFData)!)
+        let backgroundData = try PDFRewriter.rewrite(document, replacements: backgroundEdits,
+                                                     streamReplacements: backgroundStreams)
+        guard let backgroundProvider = CGDataProvider(data: backgroundData as CFData),
+              let background = CGPDFDocument(backgroundProvider)
         else { throw Failure.unreadable }
+
+        let formulaSource: CGPDFDocument?
+        if needsFormulaSource {
+            let formulaData = try PDFRewriter.rewrite(document, replacements: formulaEdits,
+                                                      streamReplacements: formulaStreams)
+            guard let formulaProvider = CGDataProvider(data: formulaData as CFData),
+                  let source = CGPDFDocument(formulaProvider)
+            else { throw Failure.unreadable }
+            formulaSource = source
+        } else {
+            formulaSource = nil
+        }
 
         try compose(document: document, background: background, formulaSource: formulaSource,
                     pages: Dictionary(uniqueKeysWithValues: pages.map { ($0.index, $0) }), to: monoOutput)
@@ -120,6 +134,8 @@ public enum NativePDFTranslator {
     struct PageWork: Sendable {
         var index: Int
         var mediaBox: CGRect
+        /// Visible crop box (intersected with `mediaBox`) used for margins, alignment and growth bounds.
+        var cropBox: CGRect
         var page: PDFPageContent
         var paragraphs: [PDFParagraph]
         var pieces: [Int: Translated] = [:]
@@ -127,6 +143,18 @@ public enum NativePDFTranslator {
         /// `PDFRewriter`'s stream replacements. A pointer is not `Sendable`, so
         /// the address travels as an integer.
         var formStreamKeys: [Int: UInt] = [:]
+
+        init(index: Int, mediaBox: CGRect, cropBox: CGRect? = nil, page: PDFPageContent,
+             paragraphs: [PDFParagraph], pieces: [Int: Translated] = [:],
+             formStreamKeys: [Int: UInt] = [:]) {
+            self.index = index
+            self.mediaBox = mediaBox
+            self.cropBox = cropBox ?? mediaBox
+            self.page = page
+            self.paragraphs = paragraphs
+            self.pieces = pieces
+            self.formStreamKeys = formStreamKeys
+        }
 
         /// The stripped page content and the stripped form streams of both copies.
         struct StrippedContents {
@@ -139,20 +167,24 @@ public enum NativePDFTranslator {
         /// Text operators go as a whole: one that draws mostly translated text is
         /// removed. When it also draws a paragraph that stays as it was (two figure
         /// labels in one operator, one translated), that paragraph is set again in
-        /// its own words at its place, or it would vanish.
+        /// its own words at its place, or it would vanish. Conversely, if a
+        /// translated paragraph's visible glyphs all live inside operators that were
+        /// kept, skip redrawing it so translated text is never painted over original glyphs.
         mutating func restoreDroppedText() {
+            func visible(_ glyph: Int) -> Bool {
+                page.glyphs.indices.contains(glyph)
+                    && !page.glyphs[glyph].unicode.trimmingCharacters(in: .whitespaces).isEmpty
+            }
             var changed = true
+            var dropped = Set<Int>()
             while changed {
                 changed = false
                 var translated = Set<Int>()
                 for index in pieces.keys { translated.formUnion(paragraphs[index].glyphIndices) }
-                var dropped = Set<Int>()
+                dropped.removeAll(keepingCapacity: true)
                 for op in page.showOps where !op.glyphRange.isEmpty {
                     let count = op.glyphRange.filter { translated.contains($0) }.count
                     if count * 2 > op.glyphRange.count { dropped.formUnion(op.glyphRange) }
-                }
-                func visible(_ glyph: Int) -> Bool {
-                    !page.glyphs[glyph].unicode.trimmingCharacters(in: .whitespaces).isEmpty
                 }
                 for (index, paragraph) in paragraphs.enumerated() where pieces[index] == nil {
                     guard paragraph.role != .formula,
@@ -164,11 +196,20 @@ public enum NativePDFTranslator {
                     changed = true
                 }
             }
+            // Prevent double-drawing when every visible glyph of a translated
+            // paragraph sits in an operator that was not stripped.
+            for index in Array(pieces.keys) {
+                let visibleGlyphs = paragraphs[index].glyphIndices.filter(visible)
+                guard !visibleGlyphs.isEmpty else { continue }
+                if !visibleGlyphs.contains(where: { dropped.contains($0) }) {
+                    pieces.removeValue(forKey: index)
+                }
+            }
         }
 
         /// Content without the translated paragraphs' glyphs, and content
         /// without only their non-formula glyphs.
-        func stripped() -> StrippedContents {
+        func stripped(includeFormulas: Bool = true) -> StrippedContents {
             var translatedGlyphs = Set<Int>()
             var formulaGlyphs = Set<Int>()
             var movedFormulaBoxes: [CGRect] = []
@@ -182,16 +223,18 @@ public enum NativePDFTranslator {
                 if !(pieces[index]?.isFallback ?? true) { movedFormulaBoxes += formulas.map(\.box) }
                 for glyph in paragraph.glyphIndices {
                     translatedGlyphs.insert(glyph)
-                    let item = page.glyphs[glyph]
-                    let center = CGPoint(x: item.bounds.midX, y: item.bounds.midY)
-                    // A tall formula (a radical, a fraction) reaches over the next line's
-                    // text, so a glyph counts only if it is a math glyph or sits on the
-                    // formula's own line.
-                    if formulas.contains(where: { formula in
-                        formula.box.contains(center)
-                            && (item.style.isMath || abs(item.origin.y - formula.baseline) <= item.fontSize * 0.8)
-                    }) {
-                        formulaGlyphs.insert(glyph)
+                    if includeFormulas {
+                        let item = page.glyphs[glyph]
+                        let center = CGPoint(x: item.bounds.midX, y: item.bounds.midY)
+                        // A tall formula (a radical, a fraction) reaches over the next line's
+                        // text, so a glyph counts only if it is a math glyph or sits on the
+                        // formula's own line.
+                        if formulas.contains(where: { formula in
+                            formula.box.contains(center)
+                                && (item.style.isMath || abs(item.origin.y - formula.baseline) <= item.fontSize * 0.8)
+                        }) {
+                            formulaGlyphs.insert(glyph)
+                        }
                     }
                 }
             }
@@ -203,30 +246,38 @@ public enum NativePDFTranslator {
                 // An operator is removed when most of its glyphs belong to translated text.
                 guard translated * 2 > glyphs.count else { continue }
                 dropAll.insert(opIndex)
-                // The formula copy keeps an operator that draws part of a formula (TeX
-                // draws "= 8" as one operator) as long as its other glyphs fall outside
-                // every formula box, because each formula is drawn by clipping this copy
-                // to its box. A tall formula's box can reach over a neighbouring line.
-                let drawsFormula = glyphs.contains { formulaGlyphs.contains($0) }
-                let textInsideAFormulaBox = glyphs.contains { glyph in
-                    guard !formulaGlyphs.contains(glyph) else { return false }
-                    let box = page.glyphs[glyph].bounds
-                    let center = CGPoint(x: box.midX, y: box.midY)
-                    return movedFormulaBoxes.contains { $0.contains(center) }
+                if includeFormulas {
+                    // The formula copy keeps an operator that draws part of a formula (TeX
+                    // draws "= 8" as one operator) as long as its other glyphs fall outside
+                    // every formula box, because each formula is drawn by clipping this copy
+                    // to its box. A tall formula's box can reach over a neighbouring line.
+                    let drawsFormula = glyphs.contains { formulaGlyphs.contains($0) }
+                    let textInsideAFormulaBox = glyphs.contains { glyph in
+                        guard !formulaGlyphs.contains(glyph) else { return false }
+                        let box = page.glyphs[glyph].bounds
+                        let center = CGPoint(x: box.midX, y: box.midY)
+                        return movedFormulaBoxes.contains { $0.contains(center) }
+                    }
+                    if !drawsFormula || textInsideAFormulaBox { dropText.insert(opIndex) }
                 }
-                if !drawsFormula || textInsideAFormulaBox { dropText.insert(opIndex) }
             }
             // Fraction bars and radical signs are paths. They move with their
             // formula, so the background must not keep them at the old place.
-            let movedPaths = page.graphics.compactMap { graphic -> PDFStreamRange? in
+            let movedPaths: [PDFStreamRange] = movedFormulaBoxes.isEmpty ? [] : page.graphics.compactMap { graphic in
                 guard graphic.kind == .path, let range = graphic.byteRange,
                       movedFormulaBoxes.contains(where: { $0.contains(graphic.bounds) }) else { return nil }
                 return PDFStreamRange(stream: graphic.stream, range: range)
             }
             let background = PDFContentStripper.removing(dropAll, from: page.streams,
                                                          showOps: page.showOps, paths: movedPaths)
-            let formulas = PDFContentStripper.removing(dropText, from: page.streams, showOps: page.showOps)
             let pageContent = page.streams.first ?? []
+            if !includeFormulas {
+                return StrippedContents(background: background[0] ?? pageContent,
+                                        formulas: pageContent,
+                                        backgroundStreams: formReplacements(background),
+                                        formulaStreams: [:])
+            }
+            let formulas = PDFContentStripper.removing(dropText, from: page.streams, showOps: page.showOps)
             return StrippedContents(background: background[0] ?? pageContent,
                                     formulas: formulas[0] ?? pageContent,
                                     backgroundStreams: formReplacements(background),
@@ -251,18 +302,128 @@ public enum NativePDFTranslator {
         }
     }
 
+    /// Visible crop box of `page`, intersected with its media box per PDF 1.7 §14.11.2.
+    static func effectiveCropBox(of page: CGPDFPage) -> CGRect {
+        let media = page.getBoxRect(.mediaBox)
+        let crop = page.getBoxRect(.cropBox)
+        guard crop.width > 0, crop.height > 0 else { return media }
+        let clipped = (media.width > 0 && media.height > 0) ? crop.intersection(media) : crop
+        return (!clipped.isNull && clipped.width > 0 && clipped.height > 0) ? clipped : media
+    }
+
     static func analyze(_ page: CGPDFPage, index: Int, textSource: PDFPage? = nil) -> PageWork {
         let mediaBox = page.getBoxRect(.mediaBox)
+        let cropBox = effectiveCropBox(of: page)
         let reading = PDFPageReader.read(page)
         var interpreted = reading.content
         if let textSource { PDFTextRecovery.fill(&interpreted.glyphs, from: textSource) }
         let paragraphs = keepingFigureLabels(
-            PDFLayoutAnalyzer.paragraphs(glyphs: interpreted.glyphs, graphics: interpreted.graphics, pageBox: mediaBox),
+            PDFLayoutAnalyzer.paragraphs(glyphs: interpreted.glyphs, graphics: interpreted.graphics, pageBox: cropBox),
             in: interpreted)
-        return PageWork(index: index, mediaBox: mediaBox, page: interpreted, paragraphs: paragraphs,
+        return PageWork(index: index, mediaBox: mediaBox, cropBox: cropBox, page: interpreted,
+                        paragraphs: paragraphs,
                         formStreamKeys: reading.formStreams.mapValues {
                             UInt(bitPattern: unsafeBitCast($0, to: UnsafeRawPointer.self))
                         })
+    }
+
+    /// Reads page snapshots serially from CoreGraphics, then runs content
+    /// interpretation and layout analysis concurrently across CPU cores.
+    static func analyzePages(
+        in document: CGPDFDocument,
+        input: URL,
+        selected: Set<Int>?,
+        progress: @Sendable (Int, Int) -> Void
+    ) async throws -> [PageWork] {
+        var snapshots: [PDFPageSnapshot] = []
+        let totalPages = document.numberOfPages
+        snapshots.reserveCapacity(selected?.count ?? totalPages)
+        for index in 0..<totalPages where selected?.contains(index) ?? true {
+            try Task.checkCancellation()
+            guard let page = document.page(at: index + 1) else { continue }
+            snapshots.append(PDFPageReader.snapshot(page, index: index))
+        }
+        guard !snapshots.isEmpty else { return [] }
+
+        let workerLimit = min(snapshots.count, max(2, ProcessInfo.processInfo.activeProcessorCount))
+
+        // 1. Interpret all content streams and decode fonts in parallel.
+        var contents = [PDFPageContent?](repeating: nil, count: snapshots.count)
+        try await withThrowingTaskGroup(of: (Int, PDFPageContent).self) { group in
+            var next = 0
+            func enqueue() {
+                guard next < snapshots.count else { return }
+                let offset = next
+                let snapshot = snapshots[offset]
+                group.addTask {
+                    try Task.checkCancellation()
+                    return (offset, PDFPageReader.interpret(snapshot))
+                }
+                next += 1
+            }
+            for _ in 0..<workerLimit { enqueue() }
+            while let (offset, content) = try await group.next() {
+                contents[offset] = content
+                enqueue()
+            }
+        }
+
+        // 2. Lazily open PDFKit only if at least one page has unmapped glyphs.
+        let needsRecovery = contents.indices.filter { offset in
+            guard let content = contents[offset] else { return false }
+            return content.glyphs.contains { $0.unicode.isEmpty && $0.renderMode != 3 && $0.renderMode != 7 }
+        }
+        if !needsRecovery.isEmpty, let textSource = PDFDocument(url: input) {
+            for offset in needsRecovery {
+                try Task.checkCancellation()
+                guard var content = contents[offset],
+                      let pdfPage = textSource.page(at: snapshots[offset].index) else { continue }
+                PDFTextRecovery.fill(&content.glyphs, from: pdfPage)
+                contents[offset] = content
+            }
+        }
+
+        // 3. Run layout analysis in parallel, preserving original page order.
+        var works = [PageWork?](repeating: nil, count: snapshots.count)
+        try await withThrowingTaskGroup(of: (Int, PageWork).self) { group in
+            var next = 0
+            var finished = 0
+            func enqueue() {
+                while next < snapshots.count {
+                    let offset = next
+                    next += 1
+                    let snapshot = snapshots[offset]
+                    guard let interpreted = contents[offset] else { continue }
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let paragraphs = keepingFigureLabels(
+                            PDFLayoutAnalyzer.paragraphs(glyphs: interpreted.glyphs,
+                                                         graphics: interpreted.graphics,
+                                                         pageBox: snapshot.cropBox),
+                            in: interpreted
+                        )
+                        let work = PageWork(
+                            index: snapshot.index,
+                            mediaBox: snapshot.mediaBox,
+                            cropBox: snapshot.cropBox,
+                            page: interpreted,
+                            paragraphs: paragraphs,
+                            formStreamKeys: snapshot.formStreamKeys
+                        )
+                        return (offset, work)
+                    }
+                    return
+                }
+            }
+            for _ in 0..<workerLimit { enqueue() }
+            while let (offset, work) = try await group.next() {
+                works[offset] = work
+                finished += 1
+                progress(finished, snapshots.count)
+                enqueue()
+            }
+        }
+        return works.compactMap { $0 }
     }
 
     /// A figure drawn as a form XObject carries its labels inside the form, in
@@ -319,24 +480,71 @@ public enum NativePDFTranslator {
 
     // MARK: - Translation
 
+    /// Key for deduplicating identical paragraph text across pages while keeping
+    /// each occurrence's own formula geometry intact.
+    private struct TranslationKey: Hashable, Sendable {
+        let source: String
+        /// Non-empty only when the paragraph contains inline formulas, so two
+        /// paragraphs with the same `{v0}` skeleton but different formula text
+        /// still produce distinct fallback translations if needed.
+        let plainSource: String
+    }
+
+    private struct UniqueJobGroup: Sendable {
+        let sampleSegments: [PDFTextSegment]
+        let occurrences: [(position: Int, formulas: [PDFTextSegment])]
+    }
+
     static func translateAll(jobs: [(Int, Int)], pages: [PageWork], concurrency: Int,
                              translate: @escaping Translate, done: @Sendable (Int) -> Void) async throws -> [Translated?] {
+        // Group identical source paragraphs in first-appearance order so repeated
+        // headings, headers, footers and boilerplate are translated once.
+        var keyToGroup: [TranslationKey: Int] = [:]
+        var groups: [UniqueJobGroup] = []
+        groups.reserveCapacity(jobs.count)
+        for (position, (pageOffset, paragraphIndex)) in jobs.enumerated() {
+            let segments = pages[pageOffset].paragraphs[paragraphIndex].segments
+            let (source, formulas) = PDFFormulaPlaceholders.source(for: segments)
+            let plainSource = formulas.isEmpty ? "" : PDFFormulaPlaceholders.plainSource(for: segments)
+            let key = TranslationKey(source: source, plainSource: plainSource)
+            if let existing = keyToGroup[key] {
+                groups[existing] = UniqueJobGroup(
+                    sampleSegments: groups[existing].sampleSegments,
+                    occurrences: groups[existing].occurrences + [(position, formulas)]
+                )
+            } else {
+                keyToGroup[key] = groups.count
+                groups.append(UniqueJobGroup(sampleSegments: segments,
+                                             occurrences: [(position, formulas)]))
+            }
+        }
+
         var results = [Translated?](repeating: nil, count: jobs.count)
         try await withThrowingTaskGroup(of: (Int, Translated?).self) { group in
             var next = 0
             var finished = 0
             func addNext() {
-                guard next < jobs.count else { return }
-                let position = next
-                let (pageOffset, paragraphIndex) = jobs[position]
-                let segments = pages[pageOffset].paragraphs[paragraphIndex].segments
-                group.addTask { (position, try await translateParagraph(segments, translate: translate)) }
+                guard next < groups.count else { return }
+                let groupIndex = next
+                let segments = groups[groupIndex].sampleSegments
+                group.addTask { (groupIndex, try await translateParagraph(segments, translate: translate)) }
                 next += 1
             }
-            for _ in 0..<max(concurrency, 1) { addNext() }
-            while let (position, translated) = try await group.next() {
-                results[position] = translated
-                finished += 1
+            for _ in 0..<min(max(concurrency, 1), groups.count) { addNext() }
+            while let (groupIndex, translated) = try await group.next() {
+                let occurrences = groups[groupIndex].occurrences
+                for (position, formulas) in occurrences {
+                    if let translated {
+                        results[position] = Translated(
+                            pieces: translated.pieces,
+                            formulas: translated.isFallback ? [] : formulas,
+                            isFallback: translated.isFallback
+                        )
+                    } else {
+                        results[position] = nil
+                    }
+                }
+                finished += occurrences.count
                 done(finished)
                 addNext()
             }
@@ -361,7 +569,7 @@ public enum NativePDFTranslator {
 
     // MARK: - Output
 
-    static func compose(document: CGPDFDocument, background: CGPDFDocument, formulaSource: CGPDFDocument,
+    static func compose(document: CGPDFDocument, background: CGPDFDocument, formulaSource: CGPDFDocument?,
                         pages: [Int: PageWork], to url: URL) throws {
         guard let context = CGContext(url as CFURL, mediaBox: nil, documentInfo(of: document)) else {
             throw Failure.unreadable
@@ -390,7 +598,8 @@ public enum NativePDFTranslator {
             context.saveGState()
             context.concatenate(view.transform)
             context.drawPDFPage(page)
-            if let work = pages[index], let formulaPage = formulaSource.page(at: index + 1) {
+            if let work = pages[index] {
+                let formulaPage = formulaSource?.page(at: index + 1)
                 drawTranslations(work, formulaPage: formulaPage, in: context)
             }
             context.restoreGState()
@@ -417,7 +626,7 @@ public enum NativePDFTranslator {
         let transform: CGAffineTransform
 
         init(_ page: CGPDFPage) {
-            let crop = page.getBoxRect(.cropBox)
+            let crop = NativePDFTranslator.effectiveCropBox(of: page)
             let turned = page.rotationAngle % 180 != 0
             size = turned ? CGSize(width: crop.height, height: crop.width) : crop.size
             transform = page.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: size),
@@ -425,13 +634,14 @@ public enum NativePDFTranslator {
         }
     }
 
-    static func drawTranslations(_ work: PageWork, formulaPage: CGPDFPage, in context: CGContext) {
+    static func drawTranslations(_ work: PageWork, formulaPage: CGPDFPage?, in context: CGContext) {
         // Every inline formula on the page, at its place in the source.
         let formulaBoxes: [(bounds: CGRect, baseline: CGFloat)] = work.pieces.values.flatMap(\.formulas)
             .compactMap { segment in
                 guard case .formula(_, let bounds, let baseline) = segment else { return nil }
                 return (bounds, baseline)
             }
+        let graphicBounds = work.page.graphics.map(\.bounds)
         for (index, paragraph) in work.paragraphs.enumerated() {
             guard let translated = work.pieces[index] else { continue }
             var inputPieces: [PDFTypesetInput.Piece] = []
@@ -447,16 +657,17 @@ public enum NativePDFTranslator {
             let input = PDFTypesetInput(
                 pieces: inputPieces,
                 box: paragraph.bounds,
-                maxBox: growthBox(for: index, in: work),
+                maxBox: growthBox(for: index, in: work, graphicBounds: graphicBounds),
                 fontSize: paragraph.fontSize,
                 lineCount: paragraph.lineBounds.count,
                 serif: paragraph.style.isSerif,
                 bold: paragraph.style.isBold,
-                alignment: isCentered(paragraph, in: work.mediaBox) ? .center : .natural,
+                alignment: alignment(of: paragraph, in: work.cropBox),
                 color: dominantColor(of: paragraph, in: work.page),
                 firstLineIndent: (paragraph.lineBounds.first?.minX ?? paragraph.bounds.minX) - paragraph.bounds.minX
             )
             let result = PDFTypesetter.draw(input, in: context)
+            guard let formulaPage else { continue }
             for (number, placement) in result.inlinePlacements {
                 guard number < translated.formulas.count,
                       case .formula(_, let bounds, let baseline) = translated.formulas[number] else { continue }
@@ -530,22 +741,50 @@ public enum NativePDFTranslator {
     }
 
     /// The space a paragraph may grow into: down to the nearest thing below it
-    /// that overlaps it horizontally, or to the bottom margin.
-    static func growthBox(for index: Int, in work: PageWork) -> CGRect {
+    /// that overlaps it horizontally, or to the bottom margin of the visible crop box.
+    static func growthBox(for index: Int, in work: PageWork, graphicBounds: [CGRect]? = nil) -> CGRect {
         let box = work.paragraphs[index].bounds
-        var floor = work.mediaBox.minY + 36
-        let obstacles = work.paragraphs.enumerated().filter { $0.offset != index }.map(\.element.bounds)
-            + work.page.graphics.map(\.bounds)
-        for other in obstacles where other.maxY <= box.minY + 0.5 && other.maxX > box.minX && other.minX < box.maxX {
+        let margin = min(36, work.cropBox.height * 0.05)
+        var floor = work.cropBox.minY + margin
+        for (offset, paragraph) in work.paragraphs.enumerated() where offset != index {
+            let other = paragraph.bounds
+            if other.maxY <= box.minY + 0.5 && other.maxX > box.minX && other.minX < box.maxX {
+                floor = max(floor, other.maxY + 1)
+            }
+        }
+        let graphics = graphicBounds ?? work.page.graphics.map(\.bounds)
+        for other in graphics where other.maxY <= box.minY + 0.5 && other.maxX > box.minX && other.minX < box.maxX {
             floor = max(floor, other.maxY + 1)
         }
         floor = min(floor, box.minY)
         return CGRect(x: box.minX, y: floor, width: box.width, height: box.maxY - floor)
     }
 
-    static func isCentered(_ paragraph: PDFParagraph, in mediaBox: CGRect) -> Bool {
-        guard paragraph.role == .heading || paragraph.role == .caption, paragraph.lineBounds.count == 1 else { return false }
-        return abs(paragraph.bounds.midX - mediaBox.midX) < 6 && paragraph.bounds.width < mediaBox.width * 0.7
+    static func alignment(of paragraph: PDFParagraph, in pageBox: CGRect) -> PDFTypesetInput.Alignment {
+        if isCentered(paragraph, in: pageBox) { return .center }
+        if isRightAligned(paragraph, in: pageBox) { return .right }
+        return .natural
+    }
+
+    static func isCentered(_ paragraph: PDFParagraph, in pageBox: CGRect) -> Bool {
+        guard paragraph.role == .heading || paragraph.role == .caption,
+              !paragraph.lineBounds.isEmpty else { return false }
+        if paragraph.lineBounds.count == 1 {
+            return abs(paragraph.bounds.midX - pageBox.midX) < 6 && paragraph.bounds.width < pageBox.width * 0.7
+        }
+        return paragraph.bounds.width < pageBox.width * 0.85
+            && paragraph.lineBounds.allSatisfy { abs($0.midX - pageBox.midX) < 6 }
+    }
+
+    static func isRightAligned(_ paragraph: PDFParagraph, in pageBox: CGRect) -> Bool {
+        guard paragraph.lineBounds.count >= 2 else { return false }
+        guard let minRight = paragraph.lineBounds.map(\.maxX).min(),
+              let maxRight = paragraph.lineBounds.map(\.maxX).max(),
+              let minLeft = paragraph.lineBounds.map(\.minX).min(),
+              let maxLeft = paragraph.lineBounds.map(\.minX).max() else { return false }
+        let rightAligned = (maxRight - minRight) <= 2.0
+        let raggedLeft = (maxLeft - minLeft) > 1.5 * max(paragraph.fontSize, 1)
+        return rightAligned && raggedLeft && paragraph.bounds.midX > pageBox.midX
     }
 
     /// Original on the left, translation on the right, on one wide page.

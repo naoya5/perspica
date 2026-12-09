@@ -94,7 +94,7 @@ private struct PageEntry {
 /// creation order and every dictionary and stream is memoized by pointer
 /// identity, which also terminates cycles such as /Parent and /P.
 private final class PDFObjectWriter {
-    private var objects: [Int: Data] = [:]
+    private var objects: [Data?] = [nil]
     private var memo: [UnsafeRawPointer: Int] = [:]
     private var nextID = 1
     /// New decoded content of the streams whose bytes change, keyed like `memo`.
@@ -128,6 +128,7 @@ private final class PDFObjectWriter {
     func reserve() -> Int {
         let id = nextID
         nextID += 1
+        objects.append(nil)
         return id
     }
 
@@ -385,27 +386,36 @@ private final class PDFObjectWriter {
     // MARK: - File
 
     func output(root: Int, info: Int?) -> Data {
-        var out = Data("%PDF-1.7\n".utf8)
+        let bodyBytes = objects.reduce(0) { $0 + ($1?.count ?? 4) }
+        var out = Data()
+        out.reserveCapacity(bodyBytes + nextID * 48 + 256)
+        out.append(contentsOf: "%PDF-1.7\n".utf8)
         // A binary comment tells tools that the file is not plain text.
-        out.append(Data([0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A]))
+        out.append(contentsOf: [0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A])
         var offsets = [Int](repeating: 0, count: nextID)
+        let nullBytes = Data("null".utf8)
+        let endObjBytes = Data("\nendobj\n".utf8)
         for id in 1..<nextID {
             offsets[id] = out.count
-            out.append(Data("\(id) 0 obj\n".utf8))
-            out.append(objects[id] ?? Data("null".utf8))
-            out.append(Data("\nendobj\n".utf8))
+            out.append(contentsOf: "\(id) 0 obj\n".utf8)
+            out.append(objects[id] ?? nullBytes)
+            out.append(endObjBytes)
         }
         let xrefOffset = out.count
-        out.append(Data("xref\n0 \(nextID)\n0000000000 65535 f \n".utf8))
+        out.append(contentsOf: "xref\n0 \(nextID)\n0000000000 65535 f \n".utf8)
         for id in 1..<nextID {
             let offset = String(offsets[id])
-            out.append(Data((String(repeating: "0", count: max(0, 10 - offset.count)) + offset + " 00000 n \n").utf8))
+            if offset.count < 10 {
+                out.append(contentsOf: repeatElement(UInt8(ascii: "0"), count: 10 - offset.count))
+            }
+            out.append(contentsOf: offset.utf8)
+            out.append(contentsOf: " 00000 n \n".utf8)
         }
         var trailer = "trailer\n<< /Size \(nextID) /Root \(root) 0 R"
         if let info { trailer += " /Info \(info) 0 R" }
         let identifier = hexString((0..<16).map { _ in UInt8.random(in: .min ... .max) })
         trailer += " /ID [\(identifier) \(identifier)] >>\nstartxref\n\(xrefOffset)\n%%EOF\n"
-        out.append(Data(trailer.utf8))
+        out.append(contentsOf: trailer.utf8)
         return out
     }
 }

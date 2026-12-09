@@ -196,6 +196,206 @@ import Testing
         }
     }
 
+    @Test func allRotationsAndCropOffsetAlignTranslatedTextBounds() async throws {
+        let directory = try Self.outputDirectory()
+        let english = "This paragraph verifies coordinate alignment across every page rotation and crop box offset."
+        let baseCrop = CGRect(x: 40, y: 250, width: 340, height: 300)
+        let baseURL = directory.appendingPathComponent("align-base.pdf")
+        try Self.makeTextPDF(english, font: "Times-Roman", at: baseURL, crop: baseCrop)
+
+        for angle in [0, 90, 180, 270] {
+            let inputURL = directory.appendingPathComponent("align-\(angle).pdf")
+            let doc = try #require(PDFDocument(url: baseURL))
+            doc.page(at: 0)?.rotation = angle
+            #expect(doc.write(to: inputURL))
+
+            let sourceCG = try #require(CGPDFDocument(inputURL as CFURL))
+            let sourcePage = try #require(sourceCG.page(at: 1))
+            let work = NativePDFTranslator.analyze(sourcePage, index: 0)
+            let originalParagraph = try #require(work.paragraphs.first { $0.translate })
+            let view = NativePDFTranslator.PageView(sourcePage)
+            let expectedRect = originalParagraph.bounds.applying(view.transform)
+
+            let outputURL = directory.appendingPathComponent("align-\(angle).ja.pdf")
+            _ = try await NativePDFTranslator.translate(
+                input: inputURL, monoOutput: outputURL, dualOutput: nil,
+                translate: Self.fakeTranslate, progress: { _, _ in })
+            let outPage = try #require(PDFDocument(url: outputURL)?.page(at: 0))
+            let expectedSize = (angle % 180 != 0)
+                ? CGSize(width: baseCrop.height, height: baseCrop.width)
+                : baseCrop.size
+            #expect(outPage.bounds(for: .mediaBox).size == expectedSize, "rotation \(angle)")
+            #expect(outPage.string?.contains("これは訳文です") == true, "rotation \(angle)")
+
+            let outCG = try #require(CGPDFDocument(outputURL as CFURL)?.page(at: 1))
+            let width = Int(ceil(expectedSize.width))
+            let height = Int(ceil(expectedSize.height))
+            var pixels = [UInt8](repeating: 255, count: width * height)
+            let bitmap = try #require(CGContext(
+                data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0
+            ))
+            bitmap.setFillColor(gray: 1, alpha: 1)
+            bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            bitmap.drawPDFPage(outCG)
+
+            var minX = width, maxX = -1, minY = height, maxY = -1
+            for row in 0..<height {
+                for col in 0..<width where pixels[row * width + col] < 240 {
+                    let pdfY = height - 1 - row
+                    if col < minX { minX = col }
+                    if col > maxX { maxX = col }
+                    if pdfY < minY { minY = pdfY }
+                    if pdfY > maxY { maxY = pdfY }
+                }
+            }
+            #expect(maxX >= minX && maxY >= minY, "rotation \(angle) rendered no ink")
+            let ink = CGRect(x: CGFloat(minX), y: CGFloat(minY),
+                             width: CGFloat(maxX - minX + 1), height: CGFloat(maxY - minY + 1))
+            // Rendered translated ink must land inside the transformed original paragraph box.
+            let tolerance: CGFloat = 12
+            #expect(ink.minX >= expectedRect.minX - tolerance, "rotation \(angle) minX \(ink) vs \(expectedRect)")
+            #expect(ink.maxX <= expectedRect.maxX + tolerance, "rotation \(angle) maxX \(ink) vs \(expectedRect)")
+            #expect(ink.minY >= expectedRect.minY - tolerance, "rotation \(angle) minY \(ink) vs \(expectedRect)")
+            #expect(ink.maxY <= expectedRect.maxY + tolerance, "rotation \(angle) maxY \(ink) vs \(expectedRect)")
+        }
+    }
+
+    @Test func growthBoxRespectsCropBoxAndAlignmentDetectsCenterAndRight() {
+        let style = PDFFontStyle(isSerif: true, isBold: false, isItalic: false, isMath: false, isMonospace: false)
+        let cropBox = CGRect(x: 40, y: 250, width: 340, height: 300)
+        let mediaBox = CGRect(x: 0, y: 0, width: 420, height: 600)
+
+        let bodyParagraph = PDFParagraph(
+            role: .body,
+            bounds: CGRect(x: 60, y: 400, width: 280, height: 40),
+            lineBounds: [CGRect(x: 60, y: 420, width: 280, height: 12),
+                         CGRect(x: 60, y: 400, width: 280, height: 12)],
+            segments: [.text("Body")], glyphIndices: [], fontSize: 12, style: style, translate: true
+        )
+        let work = NativePDFTranslator.PageWork(
+            index: 0, mediaBox: mediaBox, cropBox: cropBox,
+            page: PDFPageContent(glyphs: [], showOps: [], graphics: []),
+            paragraphs: [bodyParagraph]
+        )
+        let growth = NativePDFTranslator.growthBox(for: 0, in: work)
+        // Must not grow below cropBox.minY + margin (250 + 15 = 265), never down to mediaBox.minY + 36 (36).
+        #expect(growth.minY >= cropBox.minY)
+        #expect(growth.minY >= 264)
+
+        // Multi-line centered heading relative to cropBox (midX = 210).
+        let centeredHeading = PDFParagraph(
+            role: .heading,
+            bounds: CGRect(x: 110, y: 500, width: 200, height: 28),
+            lineBounds: [CGRect(x: 110, y: 516, width: 200, height: 12),
+                         CGRect(x: 150, y: 500, width: 120, height: 12)],
+            segments: [.text("Centered Heading")], glyphIndices: [], fontSize: 12, style: style, translate: true
+        )
+        #expect(NativePDFTranslator.alignment(of: centeredHeading, in: cropBox) == .center)
+
+        // Multi-line right-aligned block on the right side of cropBox.
+        let rightBlock = PDFParagraph(
+            role: .body,
+            bounds: CGRect(x: 240, y: 460, width: 120, height: 28),
+            lineBounds: [CGRect(x: 240, y: 476, width: 120, height: 12),
+                         CGRect(x: 280, y: 460, width: 80, height: 12)],
+            segments: [.text("Right aligned")], glyphIndices: [], fontSize: 12, style: style, translate: true
+        )
+        #expect(NativePDFTranslator.alignment(of: rightBlock, in: cropBox) == .right)
+    }
+
+    @Test func deduplicatesRepeatedParagraphsAndPreservesParallelOrder() async throws {
+        let directory = try Self.outputDirectory()
+        let multiURL = directory.appendingPathComponent("multi-dedupe.pdf")
+        var mediaBox = CGRect(x: 0, y: 0, width: 420, height: 600)
+        let context = try #require(CGContext(multiURL as CFURL, mediaBox: &mediaBox, nil))
+        let font = CTFontCreateWithName("Times-Roman" as CFString, 11, nil)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+        ]
+        func drawBox(_ text: String, in rect: CGRect) {
+            let attr = NSAttributedString(string: text, attributes: attrs)
+            let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(attr),
+                                                 CFRange(location: 0, length: 0),
+                                                 CGPath(rect: rect, transform: nil), nil)
+            CTFrameDraw(frame, context)
+        }
+        let repeated = "Repeated boilerplate notice that appears on every page of this report."
+        for pageNum in 1...4 {
+            context.beginPDFPage(nil)
+            drawBox(repeated, in: CGRect(x: 60, y: 440, width: 300, height: 80))
+            drawBox("Unique paragraph number \(pageNum) with its own distinct sentence content.",
+                    in: CGRect(x: 60, y: 280, width: 300, height: 80))
+            context.endPDFPage()
+        }
+        context.closePDF()
+
+        actor CallCounter {
+            var count = 0
+            func record() -> Int {
+                count += 1
+                return count
+            }
+        }
+        let counter = CallCounter()
+        let outputURL = directory.appendingPathComponent("multi-dedupe.ja.pdf")
+        let result = try await NativePDFTranslator.translate(
+            input: multiURL, monoOutput: outputURL, dualOutput: nil,
+            options: NativePDFTranslator.Options(concurrency: 4),
+            translate: { source in
+                let call = await counter.record()
+                // Vary delay so concurrent tasks finish out of order.
+                try await Task.sleep(for: .milliseconds((5 - (call % 4)) * 5))
+                if source.contains("Repeated boilerplate") {
+                    return "全ページ共通の定型文です。"
+                }
+                for pageNum in 1...4 where source.contains("number \(pageNum)") {
+                    return "ページ\(pageNum)の固有の段落です。"
+                }
+                return "その他"
+            },
+            progress: { _, _ in })
+
+        let totalCalls = await counter.count
+        // 4 pages × 2 paragraphs = 8 total paragraphs, but only 5 unique sources (1 repeated + 4 unique).
+        #expect(result.paragraphs == 8)
+        #expect(totalCalls == 5)
+
+        let outDoc = try #require(PDFDocument(url: outputURL))
+        #expect(outDoc.pageCount == 4)
+        for pageNum in 1...4 {
+            let text = try #require(outDoc.page(at: pageNum - 1)?.string)
+            #expect(text.contains("全ページ共通の定型文です。"), "page \(pageNum) missing repeated translation")
+            #expect(text.contains("ページ\(pageNum)の固有の段落です。"), "page \(pageNum) order mismatch")
+        }
+    }
+
+    @Test func translatedParagraphInsideKeptOperatorIsNotDoubleDrawn() {
+        let style = PDFFontStyle(isSerif: true, isBold: false, isItalic: false, isMath: false, isMonospace: false)
+        // One operator draws 12 untranslated glyphs and 4 translated glyphs (4*2 <= 16 -> operator kept).
+        let text = "KeepThisLongText" + "Tiny"
+        let glyphs = text.enumerated().map { offset, character in
+            PDFGlyph(unicode: String(character), origin: CGPoint(x: 80 + CGFloat(offset) * 5, y: 700),
+                     advance: 5, fontSize: 10, fontName: "F1", style: style, opIndex: 0, renderMode: 0)
+        }
+        let content = PDFPageContent(glyphs: glyphs,
+                                     showOps: [PDFShowOp(byteRange: 0..<20, op: "TJ", glyphRange: 0..<glyphs.count)],
+                                     graphics: [])
+        let keptParagraph = PDFParagraph(role: .other, bounds: CGRect(x: 80, y: 700, width: 80, height: 10),
+                                         lineBounds: [], segments: [.text("KeepThisLongText")],
+                                         glyphIndices: Array(0..<16), fontSize: 10, style: style, translate: false)
+        let smallParagraph = PDFParagraph(role: .body, bounds: CGRect(x: 160, y: 700, width: 20, height: 10),
+                                          lineBounds: [], segments: [.text("Tiny")],
+                                          glyphIndices: Array(16..<glyphs.count), fontSize: 10, style: style, translate: true)
+        var work = NativePDFTranslator.PageWork(
+            index: 0, mediaBox: CGRect(x: 0, y: 0, width: 612, height: 792), page: content,
+            paragraphs: [keptParagraph, smallParagraph])
+        work.pieces[1] = .init(pieces: [.text("小")], formulas: [], isFallback: false)
+        work.restoreDroppedText()
+        // Because the operator was kept, `smallParagraph` must be removed from `pieces` to prevent ghosting.
+        #expect(work.pieces[1] == nil)
+    }
+
     @Test func outlineAndDocumentInfoSurvive() async throws {
         guard FileManager.default.fileExists(atPath: Self.fixture.path) else { return }
         let output = try Self.outputDirectory().appendingPathComponent("attention.outline.pdf")

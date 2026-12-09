@@ -13,6 +13,8 @@ public struct PDFFormSource {
     public var content: [UInt8]
     /// The form's /Matrix, which maps form space to the space of the `Do` that drew it.
     public var matrix: CGAffineTransform
+    /// The form's /BBox in form space, when declared in the form dictionary.
+    public var bbox: CGRect?
     /// Font decoders of the form's own /Resources /Font.
     public var fonts: [String: any PDFCharDecoding]
     /// What the form's own XObject resources draw.
@@ -22,12 +24,14 @@ public struct PDFFormSource {
     public var resolver: (any PDFFormResolving)?
 
     public init(index: Int, content: [UInt8], matrix: CGAffineTransform = .identity,
+                bbox: CGRect? = nil,
                 fonts: [String: any PDFCharDecoding] = [:],
                 xobjectKinds: [String: PDFGraphic.Kind] = [:],
                 resolver: (any PDFFormResolving)? = nil) {
         self.index = index
         self.content = content
         self.matrix = matrix
+        self.bbox = bbox
         self.fonts = fonts
         self.xobjectKinds = xobjectKinds
         self.resolver = resolver
@@ -348,10 +352,19 @@ private struct Interpreter {
         case "Do":
             if let name = nameOperand {
                 let kind = xobjectKinds[name] ?? .image
-                addXObject(kind)
-                // The form's own content is drawn at this point of the stream,
-                // so its glyphs belong to the page exactly like the page's own.
-                if kind == .form, let source = resolver?.form(named: name) { drawForm(source) }
+                if kind == .form, let source = resolver?.form(named: name) {
+                    if let bbox = source.bbox {
+                        let bounds = bbox.applying(source.matrix.concatenating(gstate.ctm))
+                        graphics.append(PDFGraphic(kind: .form, bounds: bounds, stream: stream))
+                    } else {
+                        addXObject(.form)
+                    }
+                    // The form's own content is drawn at this point of the stream,
+                    // so its glyphs belong to the page exactly like the page's own.
+                    drawForm(source)
+                } else {
+                    addXObject(kind)
+                }
             }
         case "m", "l", "c", "v", "y", "re", "h", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n":
             performPath(name, range: range)
@@ -492,9 +505,10 @@ private struct Interpreter {
 
         let linear = CGAffineTransform(a: combined.a, b: combined.b, c: combined.c, d: combined.d,
                                        tx: 0, ty: 0)
-        let vertical = CGPoint(x: 0, y: 1).applying(linear)
+        let rawVertical = CGPoint(x: 0, y: 1).applying(linear)
+        let vertical = text.fontSize < 0 ? CGPoint(x: -rawVertical.x, y: -rawVertical.y) : rawVertical
         let horizontal = CGPoint(x: 1, y: 0).applying(linear)
-        let fontSize = text.fontSize * hypot(vertical.x, vertical.y)
+        let fontSize = abs(text.fontSize) * hypot(vertical.x, vertical.y)
 
         // Section 9.4.4: tx = ((w0 * Tfs) + Tc + (isWordSpace ? Tw : 0)) * Th.
         let tx = (char.width * text.fontSize + text.charSpacing
@@ -543,6 +557,8 @@ private struct Interpreter {
 
         let savedState = gstate
         let parentStates = savedStates
+        let savedTextMatrix = textMatrix
+        let savedTextLineMatrix = textLineMatrix
         // The sentinel absorbs a stray Q in the form's own content.
         savedStates.append(gstate)
         let savedFonts = fonts
@@ -552,6 +568,8 @@ private struct Interpreter {
 
         formStack.append(source.index)
         gstate.ctm = source.matrix.concatenating(gstate.ctm)
+        textMatrix = .identity
+        textLineMatrix = .identity
         // A form with no resources of its own is damaged, but its text still
         // reads when the resources of the stream that drew it are used.
         if !source.fonts.isEmpty { fonts = source.fonts }
@@ -568,6 +586,8 @@ private struct Interpreter {
         // A form may leave q/Q unbalanced; the drawing stream must not inherit that.
         savedStates = parentStates
         gstate = savedState
+        textMatrix = savedTextMatrix
+        textLineMatrix = savedTextLineMatrix
     }
 
     private mutating func paintPath(byteRange: Range<Int>) {

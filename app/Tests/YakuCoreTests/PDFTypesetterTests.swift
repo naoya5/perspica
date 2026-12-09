@@ -186,6 +186,27 @@ struct PDFTypesetterTests {
         #expect(result.usedRect.width < box.width)
     }
 
+    @Test("right-aligned text stays flush against the right edge of the box")
+    func rightAlignment() {
+        let box = CGRect(x: 100, y: 600, width: 300, height: 40)
+        let input = input([.text("右揃えの日付")], box: box, fontSize: 12, lineCount: 1,
+                          alignment: .right)
+        let result = PDFTypesetter.layout(input)
+        #expect(abs(box.maxX - result.usedRect.maxX) <= 1)
+        #expect(result.usedRect.minX > box.minX + 100)
+    }
+
+    @Test("narrow cell shrinks font instead of silently dropping characters")
+    func narrowBoxNoSilentTruncation() {
+        // A 10 pt wide cell cannot fit a 16 pt Japanese glyph without shrinking.
+        let box = CGRect(x: 72, y: 500, width: 10, height: 80)
+        let input = input([.text("日本語テスト")], box: box, maxBox: box, fontSize: 16, lineCount: 6)
+        let result = PDFTypesetter.layout(input)
+        #expect(result.fontSize <= 10)
+        #expect(!result.overflowed)
+        #expect(result.usedRect.width <= box.width + 0.5)
+    }
+
     @Test("the line advance follows the original leading within the allowed range")
     func lineSpacing() {
         let tight = input([.text(String(Self.abstract.prefix(120)))],

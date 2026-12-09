@@ -14,8 +14,8 @@ public struct PDFTypesetInput: Sendable {
     }
 
     /// Horizontal alignment of the typeset lines.
-    public enum Alignment: Sendable {
-        case natural, center
+    public enum Alignment: Sendable, Equatable {
+        case natural, center, right
     }
 
     public var pieces: [Piece]
@@ -129,37 +129,67 @@ extension PDFTypesetter {
         let shrinkLimit = max(start * 0.85, minimum)
         let growLimit = max(input.box.maxY - input.maxBox.minY, input.box.height)
 
-        func height(at size: CGFloat) -> CGFloat {
-            buildLayout(input, size: size).usedRect.height
+        var tallestInline: CGFloat = 0
+        var widestInline: CGFloat = 0
+        for piece in input.pieces {
+            if case .inline(_, let size, _) = piece {
+                tallestInline = max(tallestInline, size.height)
+                widestInline = max(widestInline, size.width)
+            }
+        }
+        // Allow inline objects wider than the box without forcing an unnecessary shrink,
+        // while still catching narrow columns/cells where glyphs would clip horizontally.
+        let widthLimit = max(input.box.width, widestInline) + 0.5
+
+        func makeLayout(at size: CGFloat) -> PDFTypesetLayout {
+            buildLayout(input, size: size, tallestInline: tallestInline)
+        }
+        func fits(_ layout: PDFTypesetLayout, heightLimit: CGFloat) -> Bool {
+            layout.isComplete && layout.usedRect.height <= heightLimit && layout.usedRect.width <= widthLimit
         }
 
-        var chosen = largestFitting(in: shrinkLimit...start, limit: input.box.height, height: height)
+        var chosen = largestFitting(in: shrinkLimit...start, limit: input.box.height,
+                                    makeLayout: makeLayout, fits: fits)
         if chosen == nil {
-            chosen = largestFitting(in: minimum...shrinkLimit, limit: growLimit, height: height)
+            chosen = largestFitting(in: minimum...shrinkLimit, limit: growLimit,
+                                    makeLayout: makeLayout, fits: fits)
         }
         let overflowed = chosen == nil
-        let size = chosen ?? minimum
-        let layout = buildLayout(input, size: size)
+        let size = chosen?.size ?? minimum
+        let layout = chosen?.layout ?? makeLayout(at: minimum)
         let result = PDFTypesetResult(fontSize: size, usedRect: layout.usedRect,
                                       inlinePlacements: layout.inlinePlacements, overflowed: overflowed)
         return (result, layout)
     }
 
-    /// The largest size whose text height stays within `limit`. Line height grows as the size
-    /// shrinks, so the search is monotone enough for bisection; the returned size was measured
-    /// and does fit.
-    private static func largestFitting(in range: ClosedRange<CGFloat>, limit: CGFloat,
-                                       height: (CGFloat) -> CGFloat) -> CGFloat? {
-        if height(range.upperBound) <= limit { return range.upperBound }
-        if height(range.lowerBound) > limit { return nil }
+    /// The largest size whose laid-out text stays within `limit` without dropping characters.
+    /// Returns both the chosen size and its already-built layout so `solve` does not rebuild it.
+    private static func largestFitting(
+        in range: ClosedRange<CGFloat>,
+        limit: CGFloat,
+        makeLayout: (CGFloat) -> PDFTypesetLayout,
+        fits: (PDFTypesetLayout, CGFloat) -> Bool
+    ) -> (size: CGFloat, layout: PDFTypesetLayout)? {
+        let upperLayout = makeLayout(range.upperBound)
+        if fits(upperLayout, limit) { return (range.upperBound, upperLayout) }
+        if range.lowerBound == range.upperBound { return nil }
+        let lowerLayout = makeLayout(range.lowerBound)
+        if !fits(lowerLayout, limit) { return nil }
         var low = range.lowerBound
+        var bestLayout = lowerLayout
         var high = range.upperBound
         // Eight steps resolve the range to well under a tenth of a point.
         for _ in 0..<8 {
             let middle = (low + high) / 2
-            if height(middle) <= limit { low = middle } else { high = middle }
+            let candidate = makeLayout(middle)
+            if fits(candidate, limit) {
+                low = middle
+                bestLayout = candidate
+            } else {
+                high = middle
+            }
         }
-        return low
+        return (low, bestLayout)
     }
 }
 
@@ -173,6 +203,8 @@ struct PDFTypesetLayout {
     let lineOrigins: [CGPoint]
     let usedRect: CGRect
     let inlinePlacements: [Int: CGRect]
+    /// False when CoreText could not fit every character into the frame width.
+    let isComplete: Bool
 }
 
 /// An inline object reserved by a run delegate.
@@ -212,12 +244,13 @@ private let inlineBoxAttribute = NSAttributedString.Key("YakuInlineBox")
 extension PDFTypesetter {
     /// Builds the CoreText frame for `input` at `size`. Exposed for tests, which inspect the
     /// lines to check line breaking and inline placement.
-    static func buildLayout(_ input: PDFTypesetInput, size: CGFloat) -> PDFTypesetLayout {
+    static func buildLayout(_ input: PDFTypesetInput, size: CGFloat,
+                            tallestInline precomputedTallest: CGFloat? = nil) -> PDFTypesetLayout {
         let font = font(size: size, serif: input.serif, bold: input.bold)
         let advance = lineAdvance(input, size: size)
         // A line holding a tall inline formula (a fraction) gets the height it needs,
         // otherwise the formula would overlap the line above.
-        let tallestInline = input.pieces.reduce(CGFloat(0)) { tallest, piece in
+        let tallestInline = precomputedTallest ?? input.pieces.reduce(CGFloat(0)) { tallest, piece in
             if case .inline(_, let size, _) = piece { return max(tallest, size.height) }
             return tallest
         }
@@ -227,13 +260,15 @@ extension PDFTypesetter {
         let attributed = attributedText(input, font: font, style: style)
         let framesetter = CTFramesetterCreateWithAttributedString(attributed)
         // Every line holds at least one character, so this height can never clip a line.
-        let height = CGFloat(max(attributed.length, 1)) * advance + advance
+        let height = CGFloat(max(attributed.length, 1)) * max(advance, tallestInline * 1.15) + advance
         // The path's top edge is the box's top edge: CoreText starts the first line there,
         // which keeps the paragraph anchored to the original top.
         let pathRect = CGRect(x: input.box.minX, y: input.box.maxY - height,
                               width: input.box.width, height: height)
         let path = CGPath(rect: pathRect, transform: nil)
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+        let visibleRange = CTFrameGetVisibleStringRange(frame)
+        let isComplete = visibleRange.length >= attributed.length
         let lines = (CTFrameGetLines(frame) as? [CTLine]) ?? []
         // CoreText reports line origins relative to the path's bounding box, so shift them
         // into page space.
@@ -271,7 +306,8 @@ extension PDFTypesetter {
             used = CGRect(x: input.box.minX, y: input.box.maxY, width: 0, height: 0)
         }
         return PDFTypesetLayout(attributed: attributed, frame: frame, lines: lines,
-                                lineOrigins: origins, usedRect: used, inlinePlacements: placements)
+                                lineOrigins: origins, usedRect: used, inlinePlacements: placements,
+                                isComplete: isComplete)
     }
 
     private static func attributedText(_ input: PDFTypesetInput, font: CTFont,
@@ -317,8 +353,13 @@ extension PDFTypesetter {
         var lineHeight = advance
         var maximumHeight = maximum
         var adjustment = -leading
-        var indent = alignment == .center ? 0 : firstLineIndent
-        var textAlignment: CTTextAlignment = alignment == .center ? .center : .left
+        var indent = alignment == .natural ? firstLineIndent : 0
+        var textAlignment: CTTextAlignment
+        switch alignment {
+        case .natural: textAlignment = .left
+        case .center: textAlignment = .center
+        case .right: textAlignment = .right
+        }
         return withUnsafeBytes(of: &lineHeight) { height in
             withUnsafeBytes(of: &maximumHeight) { maximumPointer in
             withUnsafeBytes(of: &indent) { indentPointer in
