@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import os
 import YakuCore
 
 /// The PDF queue: one job at a time, in the order they arrived (SPEC 8.1).
@@ -204,12 +205,17 @@ final class PDFQueue {
         let mono = temporary.appendingPathComponent("\(base).\(target).pdf")
         let dual = makeDual ? temporary.appendingPathComponent("\(base).\(target).dual.pdf") : nil
         let options = NativePDFTranslator.Options(pages: pagesByJob[job.id].flatMap(PDFPageList.parse))
+        let pendingCache = OSAllocatedUnfairLock<[(key: String, target: String)]>(initialState: [])
+        let cacheHits = OSAllocatedUnfairLock<Int>(initialState: 0)
         let translate = paragraphTranslator(
             sourceLanguage: source,
             target: target,
             form: target == "ja" ? settings.defaultForm : nil,
             context: accepted.title,
-            glossary: store.enabledGlossaryPairs()
+            glossaryIndex: store.enabledGlossaryIndex(),
+            model: ModelStore.cacheKey(),
+            pendingCache: pendingCache,
+            cacheHits: cacheHits
         )
         let started = Date()
         // The translator reports from its own tasks; the stream brings each
@@ -218,40 +224,80 @@ final class PDFQueue {
         Task { [weak self] in
             for await (value, stage) in reports { self?.progressed(job, value: value, stage: stage) }
         }
+        let store = self.store
         jobTask = Task { [weak self] in
             defer { reporter.finish() }
+            let flushPendingCache: @Sendable () async -> Void = {
+                let remaining = pendingCache.withLock { buffer -> [(key: String, target: String)] in
+                    let items = buffer
+                    buffer.removeAll(keepingCapacity: false)
+                    return items
+                }
+                if !remaining.isEmpty {
+                    await MainActor.run { store.storeBatch(remaining) }
+                }
+            }
             do {
                 let result = try await NativePDFTranslator.translate(
                     input: input, monoOutput: mono, dualOutput: dual, options: options,
                     translate: translate,
                     progress: { value, stage in reporter.yield((value, stage)) })
+                await flushPendingCache()
+                let hits = cacheHits.withLock { $0 }
                 await MainActor.run { [weak self] in
-                    AppLog.write("pdf: \(result.paragraphs) paragraphs, \(result.unchanged) left as they were, \(result.formulaFallbacks) formula fallback(s)")
+                    AppLog.write("pdf: \(result.paragraphs) paragraphs, \(hits) cache hit(s), \(result.unchanged) left as they were, \(result.formulaFallbacks) formula fallback(s)")
                     self?.translated(job, mono: mono.path, dual: dual?.path ?? "",
                                      seconds: Date().timeIntervalSince(started))
                 }
             } catch {
+                // Persist paragraphs translated before failure/cancellation so
+                // retrying the same PDF resumes instantly from cache.
+                await flushPendingCache()
                 await MainActor.run { [weak self] in self?.jobEnded(job, error: error) }
             }
         }
     }
 
     /// Translates one paragraph the way the panel translates a long text:
-    /// sentence chunks with the previous pairs as history, at PDF priority.
+    /// sentence chunks with the previous pairs as history, at PDF priority,
+    /// backed by the shared translation cache and pre-compiled glossary index.
     private func paragraphTranslator(
         sourceLanguage: String,
         target: String,
         form: TranslationForm?,
         context: String,
-        glossary: [GlossaryPair]
+        glossaryIndex: GlossaryIndex,
+        model: String,
+        pendingCache: OSAllocatedUnfairLock<[(key: String, target: String)]>,
+        cacheHits: OSAllocatedUnfairLock<Int>
     ) -> NativePDFTranslator.Translate {
         let engine = engine
+        let store = store
+        let flushThreshold = 16
         return { text in
+            let paragraphGlossary = glossaryIndex.relevant(in: text)
+            let cacheKey = CacheKey.key(
+                source: text,
+                context: context,
+                glossary: paragraphGlossary,
+                sourceLanguage: sourceLanguage,
+                targetLanguage: target,
+                form: form,
+                model: model
+            )
+            if let hit = await MainActor.run(body: { store.cached(key: cacheKey) }) {
+                cacheHits.withLock { $0 += 1 }
+                return hit
+            }
+
             let chunks = TextChunker.chunks(from: text)
             var finished: [String] = []
             var pairs: [HistoryPair] = []
             for chunk in chunks {
                 try Task.checkCancellation()
+                let chunkGlossary = chunks.count == 1
+                    ? paragraphGlossary
+                    : glossaryIndex.relevant(in: chunk.text)
                 let request = PFML3.request(
                     source: chunk.text,
                     sourceLanguage: sourceLanguage,
@@ -259,7 +305,7 @@ final class PDFQueue {
                     form: form,
                     context: context,
                     history: Array(pairs.suffix(PFML3.historyLimit)),
-                    glossary: GlossaryFilter.relevant(glossary, in: chunk.text)
+                    glossary: chunkGlossary
                 )
                 var buffer = ""
                 for try await piece in await engine.stream(request, priority: .pdf) {
@@ -269,7 +315,20 @@ final class PDFQueue {
                 finished.append(cleaned)
                 pairs.append(HistoryPair(source: chunk.text, target: cleaned))
             }
-            return TextChunker.join(finished, chunks: chunks)
+            let joined = TextChunker.join(finished, chunks: chunks)
+            if !joined.isEmpty {
+                let batchToFlush = pendingCache.withLock { buffer -> [(key: String, target: String)]? in
+                    buffer.append((key: cacheKey, target: joined))
+                    guard buffer.count >= flushThreshold else { return nil }
+                    let items = buffer
+                    buffer.removeAll(keepingCapacity: true)
+                    return items
+                }
+                if let batchToFlush {
+                    await MainActor.run { store.storeBatch(batchToFlush) }
+                }
+            }
+            return joined
         }
     }
 

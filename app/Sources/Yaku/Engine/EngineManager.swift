@@ -388,6 +388,11 @@ final class EngineManager {
             // instead (measured first-token latency is unchanged, 0.034–0.046s).
             "-ngl", "99",
             "-fa", "on",
+            // Quantize K/V cache to Q8_0 (supported by llama.cpp >= 0.7.0 with
+            // Flash Attention): halves KV cache RAM and reduces memory-bandwidth
+            // pressure across all 4 parallel slots on Apple Silicon.
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
             "--no-warmup",
             "--host", "127.0.0.1",
             "--port", "\(freePort)",
