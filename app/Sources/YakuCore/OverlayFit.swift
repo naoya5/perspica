@@ -73,56 +73,94 @@ public enum OverlayTextFit {
     ) -> OverlayTextLayout {
         let floor = min(max(minimumScale, 0.1), 1.0)
         let width = max(blockSize.width, 1)
+        let blockHeight = max(blockSize.height, 0)
+        let baseFontSize = max(originalFontSize, 0)
         let limit = widenTo.map { max($0, width) }
 
-        var candidate: CGFloat = 1.0
-        while candidate >= floor - 1e-6 {
-            let size = originalFontSize * candidate
+        func fits(at scale: CGFloat) -> (height: CGFloat, target: CGFloat)? {
+            let size = baseFontSize * scale
             if let limit {
                 // One line is the whole point here, so the target is the font's
                 // own line height rather than the box, which Vision reports as
                 // the ink and is a little shorter than a line.
-                let target = max(blockSize.height, measure(text, oneLineProbeWidth, size))
-                if let fitted = oneLineWidth(
-                    text, from: width, to: limit, size: size, height: target, measure: measure
-                ) {
-                    return OverlayTextLayout(
-                        fontSize: size,
-                        scale: candidate,
-                        width: fitted,
-                        textHeight: measure(text, fitted, size),
-                        overflow: 0
-                    )
-                }
+                let target = max(blockHeight, measure(text, oneLineProbeWidth, size))
+                let heightAtLimit = measure(text, limit, size)
+                return heightAtLimit <= target ? (heightAtLimit, target) : nil
             } else {
                 let height = measure(text, width, size)
-                if height <= blockSize.height {
-                    return OverlayTextLayout(
-                        fontSize: size,
-                        scale: candidate,
-                        width: width,
-                        textHeight: height,
-                        overflow: 0
-                    )
+                return height <= blockHeight ? (height, blockHeight) : nil
+            }
+        }
+
+        func finishFit(scale: CGFloat, target: CGFloat, measuredHeight: CGFloat) -> OverlayTextLayout {
+            let size = baseFontSize * scale
+            if let limit {
+                let fitted = oneLineWidth(
+                    text, from: width, to: limit, size: size, height: target, measure: measure
+                ) ?? limit
+                return OverlayTextLayout(
+                    fontSize: size,
+                    scale: scale,
+                    width: fitted,
+                    textHeight: measure(text, fitted, size),
+                    overflow: 0
+                )
+            }
+            return OverlayTextLayout(
+                fontSize: size,
+                scale: scale,
+                width: width,
+                textHeight: measuredHeight,
+                overflow: 0
+            )
+        }
+
+        // Fast path: check full size first (no shrinking needed for most blocks).
+        if let full = fits(at: 1.0) {
+            return finishFit(scale: 1.0, target: full.target, measuredHeight: full.height)
+        }
+
+        // Check floor before bisecting: if even the minimum scale overflows,
+        // skip intermediate probes and jump straight to the overflow layout.
+        if floor < 1.0, let floorFit = fits(at: floor) {
+            var low = floor
+            var high: CGFloat = 1.0
+            var bestScale = floor
+            var bestFit = floorFit
+            // 10 halvings resolve scale to within ~0.001 (~0.1% of font size),
+            // avoiding the coarse 5% step drops of linear scanning.
+            for _ in 0..<10 {
+                let mid = (low + high) / 2
+                if let hit = fits(at: mid) {
+                    bestScale = mid
+                    bestFit = hit
+                    low = mid
+                } else {
+                    high = mid
                 }
             }
-            candidate -= scaleStep
+            return finishFit(scale: bestScale, target: bestFit.target, measuredHeight: bestFit.height)
         }
 
         // The floor, and it still does not fit: the text wraps in the room it
         // was given and the backing grows downward.
-        let size = originalFontSize * floor
-        let target = max(blockSize.height, measure(text, oneLineProbeWidth, size))
-        let fallbackWidth = limit.map {
-            legalWrapWidth(text, upTo: $0, atLeast: width, size: size, height: target, measure: measure)
-        } ?? width
+        let size = baseFontSize * floor
+        let fallbackWidth: CGFloat
+        if let limit {
+            let target = max(blockHeight, measure(text, oneLineProbeWidth, size))
+            fallbackWidth = legalWrapWidth(
+                text, upTo: limit, atLeast: width, size: size, height: target, measure: measure
+            )
+        } else {
+            fallbackWidth = width
+        }
         let height = measure(text, fallbackWidth, size)
         return OverlayTextLayout(
             fontSize: size,
             scale: floor,
             width: fallbackWidth,
             textHeight: height,
-            overflow: max(0, height - blockSize.height)
+            overflow: max(0, height - blockHeight)
         )
     }
 
@@ -157,10 +195,11 @@ public enum OverlayTextFit {
     /// before one of these strands it at the start of the next line, which is
     /// what the overlay used to draw (`プライバシ` / `ー`).
     public static let lineStartForbidden = "ー〜～ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ々ヽヾゝゞ、。，．,.:;：；!！?？)）]］}｝」』】〕〉》”’"
+    private static let lineStartForbiddenSet: Set<Character> = Set(lineStartForbidden)
 
     /// Whether a line may not begin with this character.
     public static func isLineStartForbidden(_ character: Character) -> Bool {
-        lineStartForbidden.contains(character)
+        lineStartForbiddenSet.contains(character)
     }
 
     /// The number of characters of `text` that fit on the first line at this
@@ -213,20 +252,22 @@ public enum OverlayTextFit {
         measure: (String, CGFloat, CGFloat) -> CGFloat
     ) -> CGFloat {
         guard !text.isEmpty else { return maximum }
+        let characters = Array(text)
         let greedy = firstLineCount(text, width: maximum, size: size, height: height, measure: measure)
         // The whole text fits on one line, or nothing fits: nothing to fix.
-        guard greedy > 0, greedy < text.count else { return maximum }
-        guard isLineStartForbidden(text[text.index(text.startIndex, offsetBy: greedy)]) else {
+        guard greedy > 0, greedy < characters.count else { return maximum }
+        guard isLineStartForbidden(characters[greedy]) else {
             return maximum
         }
         // Move the break earlier until the next line starts on a legal
-        // character. Two characters are always separable, so this ends.
+        // character. If no legal earlier break exists, keep the maximum width.
         var count = greedy - 1
-        while count > 1, isLineStartForbidden(text[text.index(text.startIndex, offsetBy: count)]) {
+        while count > 1, isLineStartForbidden(characters[count]) {
             count -= 1
         }
+        guard count >= 1 else { return maximum }
         guard let needed = oneLineWidth(
-            String(text.prefix(count)),
+            String(characters.prefix(count)),
             from: 1,
             to: maximum,
             size: size,

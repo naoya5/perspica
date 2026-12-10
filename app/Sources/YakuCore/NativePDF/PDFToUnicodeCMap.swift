@@ -97,7 +97,11 @@ public struct PDFToUnicodeCMap: Sendable, Equatable {
         for range in codeSpaceRanges {
             let length = range.byteLength
             guard length > 0, index + length <= bytes.count else { continue }
-            let value = PDFToUnicodeCMap.code(Array(bytes[index..<(index + length)]))
+            var value = 0
+            let limit = min(length, 4)
+            for offset in 0..<limit {
+                value = value << 8 | Int(bytes[index + offset])
+            }
             if value >= range.low, value <= range.high { return length }
         }
         return nil
@@ -106,7 +110,10 @@ public struct PDFToUnicodeCMap: Sendable, Equatable {
     // MARK: - Bytes to values
 
     private static func code(_ bytes: [UInt8]) -> Int {
-        bytes.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        var value = 0
+        let limit = min(bytes.count, 4)
+        for i in 0..<limit { value = value << 8 | Int(bytes[i]) }
+        return value
     }
 
     private static func codeSpaceRange(low: [UInt8], high: [UInt8]) -> CodeSpaceRange? {
@@ -117,11 +124,20 @@ public struct PDFToUnicodeCMap: Sendable, Equatable {
     /// Destinations are UTF-16BE. An odd byte count is repaired by adding a
     /// leading zero byte, which is what a one byte destination usually means.
     private static func text(_ bytes: [UInt8]) -> String {
-        var bytes = bytes
-        if bytes.count % 2 == 1 { bytes.insert(0, at: 0) }
+        // Fast path for the common single BMP code unit (1 or 2 bytes).
+        if bytes.count == 2 {
+            let unit = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
+            if let scalar = Unicode.Scalar(unit) { return String(scalar) }
+        } else if bytes.count == 1 {
+            if let scalar = Unicode.Scalar(UInt32(bytes[0])) { return String(scalar) }
+        }
         var units: [UInt16] = []
-        units.reserveCapacity(bytes.count / 2)
+        units.reserveCapacity((bytes.count + 1) / 2)
         var index = 0
+        if bytes.count % 2 == 1 {
+            units.append(UInt16(bytes[0]))
+            index = 1
+        }
         while index + 1 < bytes.count {
             units.append(UInt16(bytes[index]) << 8 | UInt16(bytes[index + 1]))
             index += 2
@@ -197,8 +213,13 @@ enum PDFToUnicodeCMapTokenizer {
                     index += 1
                     continue
                 }
-                let word = String(decoding: bytes[start..<index], as: UTF8.self)
-                tokens.append(Double(word) == nil ? .operation(word) : .number)
+                let firstByte = bytes[start]
+                if (firstByte >= 0x30 && firstByte <= 0x39) || firstByte == 0x2D || firstByte == 0x2B || firstByte == 0x2E {
+                    let word = String(decoding: bytes[start..<index], as: UTF8.self)
+                    tokens.append(Double(word) == nil ? .operation(word) : .number)
+                } else {
+                    tokens.append(.operation(String(decoding: bytes[start..<index], as: UTF8.self)))
+                }
             }
         }
         return tokens
@@ -265,13 +286,23 @@ enum PDFToUnicodeCMapTokenizer {
 
     private static func hexadecimalString(_ bytes: [UInt8], from start: Int) -> ([UInt8], Int) {
         var index = start + 1
-        var digits: [UInt8] = []
+        var result: [UInt8] = []
+        var high: UInt8?
         while index < bytes.count, bytes[index] != 0x3E {
-            if !isWhiteSpace(bytes[index]) { digits.append(bytes[index]) }
+            let byte = bytes[index]
             index += 1
+            if isWhiteSpace(byte) { continue }
+            let nibble = hexadecimalValue(byte)
+            if let pending = high {
+                result.append(pending << 4 | nibble)
+                high = nil
+            } else {
+                high = nibble
+            }
         }
+        if let pending = high { result.append(pending << 4) }
         if index < bytes.count { index += 1 }
-        return (hexadecimalBytes(digits), index)
+        return (result, index)
     }
 
     static func hexadecimalBytes(_ digits: [UInt8]) -> [UInt8] {

@@ -18,10 +18,12 @@ final class ManagerModel {
     let downloader = ModelDownloader()
 
     var history: [HistoryItem] = []
+    @ObservationIgnored private var historyByID: [PersistentIdentifier: HistoryItem] = [:]
     var glossary: [GlossaryEntry] = []
     /// Searched 200 ms after the last keystroke, not on every one.
     var historySearch = "" {
         didSet {
+            guard historySearch != oldValue else { return }
             searchTask?.cancel()
             searchTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -31,11 +33,15 @@ final class ManagerModel {
         }
     }
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var glossarySaveTask: Task<Void, Never>?
     var selectedHistory: HistoryItem?
     var selectedGlossary: Set<PersistentIdentifier> = []
 
-    /// Installed state per catalogue model, refreshed after a download.
+    /// Installed state, partial download sizes, and development-file fallback
+    /// cached here so SwiftUI renders never stat the filesystem.
     var installed: [String: Bool] = [:]
+    var partialBytesByID: [String: Int64] = [:]
+    var isUsingDevelopmentFile = false
     var modelNote: String?
     /// The model whose licence is being shown; the download waits for consent.
     var licenseModel: TranslationModel?
@@ -46,18 +52,32 @@ final class ManagerModel {
         downloader.onFinished = { [weak self] model in
             self?.modelFinished(model)
         }
-        reloadHistory()
-        reloadGlossary()
-        refreshInstalled()
+    }
+
+    /// Refreshes only the data needed by `section`.
+    func refresh(for section: ManagerSection) {
+        flushPendingGlossarySave()
+        switch section {
+        case .history: reloadHistory()
+        case .glossary: reloadGlossary()
+        case .models: refreshInstalled()
+        case .translate, .pdf: break
+        }
     }
 
     // MARK: history
 
     func reloadHistory() {
         history = store.history(search: historySearch)
+        historyByID = Dictionary(uniqueKeysWithValues: history.map { ($0.persistentModelID, $0) })
         if !historySearch.isEmpty {
             AppLog.write("history: search matched \(history.count) row(s)")
         }
+    }
+
+    func historyItem(for id: PersistentIdentifier?) -> HistoryItem? {
+        guard let id else { return nil }
+        return historyByID[id]
     }
 
     func deleteHistory(_ items: [HistoryItem]) {
@@ -78,6 +98,7 @@ final class ManagerModel {
     // MARK: glossary
 
     func reloadGlossary() {
+        flushPendingGlossarySave()
         glossary = store.glossary()
     }
 
@@ -85,12 +106,14 @@ final class ManagerModel {
         let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSource.isEmpty else { return }
+        flushPendingGlossarySave()
         _ = store.addGlossaryEntry(source: trimmedSource, target: trimmedTarget)
         reloadGlossary()
     }
 
     func deleteGlossary(_ entries: [GlossaryEntry]) {
         guard !entries.isEmpty else { return }
+        flushPendingGlossarySave()
         store.deleteGlossaryEntries(entries)
         selectedGlossary.subtract(entries.map(\.persistentModelID))
         reloadGlossary()
@@ -102,24 +125,35 @@ final class ManagerModel {
 
     func setGlossaryEnabled(_ entry: GlossaryEntry, _ enabled: Bool) {
         entry.enabled = enabled
-        saveGlossary()
-    }
-
-    /// Called after an inline edit in the table.
-    func glossaryEdited() {
-        saveGlossary()
-    }
-
-    private func saveGlossary() {
+        flushPendingGlossarySave()
         store.saveNow()
-        reloadGlossary()
+    }
+
+    /// Called after an inline edit in the table; debounced so typing does not
+    /// trigger a SQLite save and full list reload on every keystroke.
+    func glossaryEdited() {
+        glossarySaveTask?.cancel()
+        glossarySaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            self?.glossarySaveTask = nil
+            self?.store.saveNow()
+        }
+    }
+
+    func flushPendingGlossarySave() {
+        guard glossarySaveTask != nil else { return }
+        glossarySaveTask?.cancel()
+        glossarySaveTask = nil
+        store.saveNow()
     }
 
     func moveGlossary(from source: IndexSet, to destination: Int) {
+        flushPendingGlossarySave()
         var entries = glossary
         entries.move(fromOffsets: source, toOffset: destination)
         store.reorderGlossary(entries)
-        reloadGlossary()
+        glossary = entries
     }
 
     func importGlossary(from url: URL) {
@@ -132,12 +166,14 @@ final class ManagerModel {
             modelNote = "CSV に読み込める行がありませんでした"
             return
         }
+        flushPendingGlossarySave()
         store.addGlossaryEntries(rows)
         reloadGlossary()
         modelNote = "\(rows.count) 件を読み込みました"
     }
 
     func exportGlossary(to url: URL) {
+        flushPendingGlossarySave()
         do {
             try store.glossaryCSV().write(to: url, atomically: true, encoding: .utf8)
             modelNote = "CSV を書き出しました"
@@ -152,10 +188,15 @@ final class ManagerModel {
 
     func refreshInstalled() {
         var state: [String: Bool] = [:]
+        var partials: [String: Int64] = [:]
         for model in ModelCatalog.models {
-            state[model.id] = ModelStore.isInstalled(model)
+            let isInstalled = ModelStore.isInstalled(model)
+            state[model.id] = isInstalled
+            partials[model.id] = isInstalled ? 0 : ModelStore.partialBytes(model)
         }
         installed = state
+        partialBytesByID = partials
+        isUsingDevelopmentFile = ModelStore.isUsingDevelopmentFile
     }
 
     func isInstalled(_ model: TranslationModel) -> Bool {
@@ -163,7 +204,7 @@ final class ManagerModel {
     }
 
     func partialBytes(_ model: TranslationModel) -> Int64 {
-        ModelStore.partialBytes(model)
+        partialBytesByID[model.id] ?? 0
     }
 
     /// Asks for the licence first (SPEC 4.4: 取得の前に PLaMo Community License を
@@ -190,6 +231,7 @@ final class ManagerModel {
 
     func cancelDownload() {
         downloader.cancel()
+        refreshInstalled()
     }
 
     private func modelFinished(_ model: TranslationModel) {

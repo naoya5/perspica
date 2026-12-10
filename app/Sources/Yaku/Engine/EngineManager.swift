@@ -41,8 +41,12 @@ final class EngineManager {
     static let startupTimeout: TimeInterval = 15
 
     private(set) var state: State = .stopped
-    private(set) var port: UInt16?
-    private(set) var apiKey: String?
+    private(set) var port: UInt16? {
+        didSet { rebuildClient() }
+    }
+    private(set) var apiKey: String? {
+        didSet { rebuildClient() }
+    }
     private(set) var idleSeconds: Double = EngineManager.defaultIdleSeconds
     private(set) var lastStartFailure: StartFailure?
 
@@ -72,9 +76,15 @@ final class EngineManager {
     /// tell whether the engine it used is still the one serving.
     private(set) var generation: UInt64 = 0
 
-    var client: EngineClient? {
-        guard let port, let apiKey else { return nil }
-        return EngineClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, apiKey: apiKey)
+    /// Cached client for the running engine, rebuilt only when port or apiKey changes.
+    private(set) var client: EngineClient?
+
+    private func rebuildClient() {
+        guard let port, let apiKey else {
+            client = nil
+            return
+        }
+        client = EngineClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, apiKey: apiKey)
     }
 
     var isRunning: Bool { process?.isRunning == true && state == .running }
@@ -145,18 +155,23 @@ final class EngineManager {
     /// Cancelling the consuming task releases the slot and closes the
     /// connection, which stops the generation.
     func stream(_ request: CompletionRequest, priority: EnginePriority) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task { @MainActor [weak self] in
-                guard let self else {
-                    continuation.finish(throwing: EngineStreamError.engineStopped)
-                    return
-                }
+        let slots = self.slots
+        return AsyncThrowingStream { continuation in
+            // Run the streaming pipeline off the main actor so each arriving
+            // token does not bounce through MainActor before reaching the consumer.
+            let task = Task.detached { [weak self] in
                 do {
                     try await EngineRequestRunner.run(
                         priority: priority,
-                        slots: self.slots,
-                        ensureRunning: { [weak self] in await self?.ensureRunning() ?? false },
-                        isServing: { [weak self] generation in await self?.isServing(generation) ?? false },
+                        slots: slots,
+                        ensureRunning: { [weak self] in
+                            await MainActor.run { self } != nil
+                                ? await self?.ensureRunning() ?? false
+                                : false
+                        },
+                        isServing: { [weak self] generation in
+                            await self?.isServing(generation) ?? false
+                        },
                         open: { [weak self] in
                             guard let self, let current = await self.currentClient() else {
                                 throw EngineStreamError.engineStopped
@@ -169,7 +184,7 @@ final class EngineManager {
                         onRestart: { [weak self] in await self?.noteRestart(priority) },
                         yield: { _ = continuation.yield($0) }
                     )
-                    self.markUsed()
+                    await self?.markUsed()
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -373,6 +388,11 @@ final class EngineManager {
             // instead (measured first-token latency is unchanged, 0.034–0.046s).
             "-ngl", "99",
             "-fa", "on",
+            // Quantize K/V cache to Q8_0 (supported by llama.cpp >= 0.7.0 with
+            // Flash Attention): halves KV cache RAM and reduces memory-bandwidth
+            // pressure across all 4 parallel slots on Apple Silicon.
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
             "--no-warmup",
             "--host", "127.0.0.1",
             "--port", "\(freePort)",
@@ -435,7 +455,7 @@ final class EngineManager {
             port: freePort,
             executable: executable,
             model: model,
-            startedAt: ISO8601DateFormatter().string(from: Date())
+            startedAt: Date().ISO8601Format()
         ))
         AppLog.write("engine start server=\(serverPid ?? 0) watchdog=\(EngineWatchdog.script.count) bytes")
         if Task.isCancelled { return false }
@@ -499,9 +519,13 @@ final class EngineManager {
 
     private func waitForServerPid() async -> pid_t? {
         let deadline = Date().addingTimeInterval(3)
+        var sleepNs: UInt64 = 15_000_000
         while Date() < deadline, !Task.isCancelled {
             if let pid = EngineWatchdog.serverPid(), pid > 0 { return pid }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: sleepNs)
+            if sleepNs < 50_000_000 {
+                sleepNs = min(50_000_000, sleepNs + 10_000_000)
+            }
         }
         return nil
     }
@@ -551,11 +575,11 @@ final class EngineManager {
             shell.terminate()
         }
 
-        for _ in 0..<30 {
+        for _ in 0..<120 {
             let shellAlive = shell?.isRunning == true
             let serverAlive = server.map { kill($0, 0) == 0 } ?? false
             if !shellAlive && !serverAlive { break }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 25_000_000)
         }
 
         if let server, kill(server, 0) == 0 {
@@ -730,11 +754,15 @@ final class EngineManager {
     }
 
     static func randomAPIKey() -> String {
-        var bytes = [UInt8](repeating: 0, count: 24)
-        for index in bytes.indices {
-            bytes[index] = UInt8.random(in: 0...255)
+        let hex: [UInt8] = Array("0123456789abcdef".utf8)
+        return String(unsafeUninitializedCapacity: 48) { buffer in
+            for i in 0..<24 {
+                let byte = UInt8.random(in: 0...255)
+                buffer[i * 2] = hex[Int(byte >> 4)]
+                buffer[i * 2 + 1] = hex[Int(byte & 0x0F)]
+            }
+            return 48
         }
-        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     static func commandLine(of pid: Int32) -> String? {

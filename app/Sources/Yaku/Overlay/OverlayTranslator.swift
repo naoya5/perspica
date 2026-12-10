@@ -3,10 +3,10 @@ import YakuCore
 
 /// Translates the blocks read off one screen (SPEC 9 の訳, SPEC 5.2 の F4).
 ///
-/// The specification's order: at most three requests in flight, started in
-/// reading order (top to bottom). Each block is translated on its own, with the
-/// other blocks of the same screen as context, and carries the glossary and the
-/// cache of the panel and HUD.
+/// The specification's order: at most three requests in flight, prioritized by
+/// focal reading order. Identical texts on the same screen share a single
+/// inference request and fan out to every matching block, and cached blocks are
+/// delivered immediately without waiting behind inference workers.
 ///
 /// Priority (SPEC 7.3): the dialogue surfaces come first, so this translator is
 /// cancelled as soon as a new panel or HUD request starts. It never cancels a
@@ -35,10 +35,12 @@ final class OverlayTranslator {
     private(set) var skippedCount = 0
     private(set) var failure: TranslationCoordinator.TranslationFailure?
 
-    /// The blocks this run is working through, in reading order, with the index
-    /// each one has in the overlay's model. A second reading pass can add to it
-    /// while it is going (`extend`).
+    /// The work queue in translation priority order, carrying each block's
+    /// stable index in the overlay's model.
     private var queue: [(index: Int, block: OCRBlock)] = []
+    /// All block texts indexed by model block index (reading order), used to
+    /// build consistent surrounding context regardless of translation priority.
+    private var readingOrderTexts: [String] = []
     private var cursor = 0
     private var remaining = 0
     private var runTotal = 0
@@ -54,9 +56,20 @@ final class OverlayTranslator {
         let context: String?
         let glossary: [GlossaryPair]
         let cacheKey: String
+        let dedupKey: String
     }
     private var prepared: [Int: Prepared] = [:]
     private var cacheHits: [String: String] = [:]
+    /// Deduplication state within the current run: identical normalized texts
+    /// share one inference call and fan out immediately to all matching blocks.
+    private var inFlightWaiters: [String: [Int]] = [:]
+    private enum RunResult {
+        case translated(String)
+        case skipped
+        case empty
+        case failed
+    }
+    private var runResults: [String: RunResult] = [:]
     private var pendingCache: [(key: String, target: String)] = []
     private var pendingHistory: [HistoryItem] = []
 
@@ -66,14 +79,24 @@ final class OverlayTranslator {
     }
 
     /// Starts a run. Any run already going is cancelled first.
-    func start(blocks: [OCRBlock]) {
+    /// `priorityOrder` optionally specifies the order of block indices to
+    /// translate first (e.g. gaze/center-prioritized reading order).
+    func start(blocks: [OCRBlock], priorityOrder: [Int]? = nil) {
         cancel(notify: false)
         guard !blocks.isEmpty else {
             onFinished?(true)
             return
         }
         generation += 1
-        queue = blocks.enumerated().map { (index: $0.offset, block: $0.element) }
+        readingOrderTexts = blocks.map(\.text)
+
+        let order: [Int]
+        if let priorityOrder, priorityOrder.count == blocks.count {
+            order = priorityOrder
+        } else {
+            order = Array(blocks.indices)
+        }
+        queue = order.map { (index: $0, block: blocks[$0]) }
         cursor = 0
         remaining = queue.count
         runTotal = queue.count
@@ -82,11 +105,12 @@ final class OverlayTranslator {
         activeWorkers = 0
         skippedCount = 0
         failure = nil
+        inFlightWaiters = [:]
+        runResults = [:]
 
         let settings = AppSettings.shared
-        let allTexts = blocks.map(\.text)
-        let prose = allTexts.filter { !CodeLikeText.isCodeLike($0) }
-        let texts = prose.isEmpty ? allTexts : prose
+        let prose = readingOrderTexts.filter { !CodeLikeText.isCodeLike($0) }
+        let texts = prose.isEmpty ? readingOrderTexts : prose
         // The target language follows the screen as a whole, so one short block
         // cannot be read as a different language (SPEC 5.1). Code is left out:
         // a page of English prose with Python in it was read as Dutch.
@@ -97,6 +121,10 @@ final class OverlayTranslator {
         model = ModelStore.cacheKey()
         glossaryPairs = store.enabledGlossaryPairs()
         prepare(items: queue)
+
+        // Move already-cached items to the front of the queue so they render
+        // immediately without waiting behind uncached inference calls.
+        prioritizeCacheHits(from: 0)
 
         AppLog.write("overlay: translating \(blocks.count) block(s) "
             + "source=\(sourceLanguage ?? "?") target=\(target) "
@@ -111,13 +139,37 @@ final class OverlayTranslator {
     /// these blocks too.
     func extend(blocks: [OCRBlock], indexes: [Int]) {
         guard !blocks.isEmpty, blocks.count == indexes.count, generation > 0 else { return }
-        queue.append(contentsOf: zip(indexes, blocks).map { (index: $0.0, block: $0.1) })
-        prepare(items: Array(queue.suffix(blocks.count)))
+        readingOrderTexts.append(contentsOf: blocks.map(\.text))
+        let startOffset = queue.count
+        let added = zip(indexes, blocks).map { (index: $0.0, block: $0.1) }
+        queue.append(contentsOf: added)
+        prepare(items: added)
+        prioritizeCacheHits(from: max(cursor, startOffset))
         remaining += blocks.count
         runTotal += blocks.count
         AppLog.write("overlay: \(blocks.count) more block(s) from the tiled pass")
         if !isRunning { isRunning = true }
         spawnWorkers(token: generation)
+    }
+
+    /// Moves items with an existing cache hit ahead of uncached items in
+    /// `queue[start...]` while preserving relative priority within each group.
+    private func prioritizeCacheHits(from start: Int) {
+        guard start < queue.count else { return }
+        let slice = queue[start...]
+        var cached: [(index: Int, block: OCRBlock)] = []
+        var uncached: [(index: Int, block: OCRBlock)] = []
+        cached.reserveCapacity(slice.count)
+        uncached.reserveCapacity(slice.count)
+        for item in slice {
+            if let prep = prepared[item.index], cacheHits[prep.cacheKey] != nil {
+                cached.append(item)
+            } else {
+                uncached.append(item)
+            }
+        }
+        guard !cached.isEmpty, !uncached.isEmpty else { return }
+        queue.replaceSubrange(start..<queue.count, with: cached + uncached)
     }
 
     private func spawnWorkers(token: Int) {
@@ -130,41 +182,89 @@ final class OverlayTranslator {
                 defer { self.workerStopped(token: token) }
                 while true {
                     guard token == self.generation else { return }
-                    let index = self.cursor
-                    guard index < self.queue.count else { return }
+                    let queueIndex = self.cursor
+                    guard queueIndex < self.queue.count else { return }
                     self.cursor += 1
 
-                    let item = self.queue[index]
-                    guard let prepared = self.prepared[item.index] else { return }
-                    let translation = await self.translate(
+                    let item = self.queue[queueIndex]
+                    guard let prep = self.prepared[item.index] else {
+                        self.markFinished(count: 1, token: token)
+                        continue
+                    }
+
+                    // 1. Reuse a result already completed earlier in this run.
+                    if let existing = self.runResults[prep.dedupKey] {
+                        switch existing {
+                        case .translated(let text):
+                            AppLog.write("overlay: block \(item.index) dedup=reused")
+                            await self.onTranslation?(item.index, text)
+                        case .skipped:
+                            self.skippedCount += 1
+                        case .empty, .failed:
+                            break
+                        }
+                        guard token == self.generation else { return }
+                        self.markFinished(count: 1, token: token)
+                        continue
+                    }
+
+                    // 2. Coalesce with an identical in-flight request so we
+                    // never run duplicate inference on llama-server.
+                    if self.inFlightWaiters[prep.dedupKey] != nil {
+                        self.inFlightWaiters[prep.dedupKey]?.append(item.index)
+                        AppLog.write("overlay: block \(item.index) dedup=coalesced")
+                        continue
+                    }
+
+                    self.inFlightWaiters[prep.dedupKey] = [item.index]
+                    let result = await self.translate(
                         block: item.block,
                         index: item.index,
-                        context: prepared.context,
+                        context: prep.context,
                         sourceLanguage: self.sourceLanguage,
                         target: self.target,
                         form: self.form,
-                        glossary: prepared.glossary,
-                        cacheKey: prepared.cacheKey
+                        glossary: prep.glossary,
+                        cacheKey: prep.cacheKey
                     )
                     guard token == self.generation else { return }
-                    if let translation {
-                        await self.onTranslation?(item.index, translation)
+
+                    self.runResults[prep.dedupKey] = result
+                    let waiters = self.inFlightWaiters.removeValue(forKey: prep.dedupKey) ?? [item.index]
+
+                    switch result {
+                    case .translated(let text):
+                        for waiterIndex in waiters {
+                            guard token == self.generation else { return }
+                            await self.onTranslation?(waiterIndex, text)
+                        }
+                    case .skipped:
+                        // The leader already incremented skippedCount inside `translate`.
+                        if waiters.count > 1 {
+                            self.skippedCount += waiters.count - 1
+                        }
+                    case .empty, .failed:
+                        break
                     }
                     guard token == self.generation else { return }
-                    self.remaining -= 1
-                    if self.remaining == 0 {
-                        self.flushRecords()
-                        self.isRunning = false
-                        let seconds = CFAbsoluteTimeGetCurrent() - self.runStarted
-                        AppLog.write(String(
-                            format: "overlay: all %d block(s) translated in %.3fs", self.runTotal, seconds
-                        ))
-                        self.onFinished?(true)
-                        return
-                    }
+                    self.markFinished(count: waiters.count, token: token)
                 }
             }
             workers.append(task)
+        }
+    }
+
+    private func markFinished(count: Int, token: Int) {
+        guard token == generation else { return }
+        remaining = max(0, remaining - count)
+        if remaining == 0 {
+            flushRecords()
+            isRunning = false
+            let seconds = CFAbsoluteTimeGetCurrent() - runStarted
+            AppLog.write(String(
+                format: "overlay: all %d block(s) translated in %.3fs", runTotal, seconds
+            ))
+            onFinished?(true)
         }
     }
 
@@ -185,10 +285,13 @@ final class OverlayTranslator {
         workers = []
         activeWorkers = 0
         queue = []
+        readingOrderTexts = []
         cursor = 0
         remaining = 0
         prepared = [:]
         cacheHits = [:]
+        inFlightWaiters = [:]
+        runResults = [:]
         isRunning = false
         AppLog.write("overlay: translation cancelled")
         if notify { onFinished?(false) }
@@ -205,13 +308,13 @@ final class OverlayTranslator {
         form: TranslationForm?,
         glossary: [GlossaryPair],
         cacheKey: String
-    ) async -> String? {
+    ) async -> RunResult {
         let text = block.text
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .empty }
         if CodeLikeText.isCodeLike(text) {
             skippedCount += 1
             AppLog.write("overlay: block \(index) left as is (code or symbols)")
-            return nil
+            return .skipped
         }
         let blockStarted = CFAbsoluteTimeGetCurrent()
 
@@ -219,11 +322,11 @@ final class OverlayTranslator {
             AppLog.write("overlay: block \(index) cache=hit")
             if CodeLikeText.isUnchanged(source: text, translation: hit) {
                 skippedCount += 1
-                return nil
+                return .skipped
             }
             record(text: text, translation: hit, sourceLanguage: sourceLanguage, target: target,
                    form: form, seconds: CFAbsoluteTimeGetCurrent() - blockStarted)
-            return hit
+            return .translated(hit)
         }
 
         // The engine is started before the capture when the hotkey is pressed,
@@ -233,7 +336,7 @@ final class OverlayTranslator {
                 failure = TranslationCoordinator.TranslationFailure(startFailure: engine.lastStartFailure)
             }
             AppLog.write("overlay: engine unavailable for block \(index)")
-            return nil
+            return .failed
         }
         engine.markUsed()
 
@@ -281,24 +384,25 @@ final class OverlayTranslator {
                 }
             }
             AppLog.write("overlay: block \(index) failed: \(error)")
-            return nil
+            return .failed
         }
 
         let joined = TextChunker.join(finished, chunks: chunks)
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return .failed }
         guard !joined.isEmpty else {
             if failure == nil { failure = .requestFailed }
-            return nil
+            return .failed
         }
         if CodeLikeText.isUnchanged(source: text, translation: joined) {
             skippedCount += 1
             AppLog.write("overlay: block \(index) left as is (the translation repeated the source)")
-            return nil
+            return .skipped
         }
+        cacheHits[cacheKey] = joined
         pendingCache.append((key: cacheKey, target: joined))
         record(text: text, translation: joined, sourceLanguage: sourceLanguage, target: target,
                form: form, seconds: CFAbsoluteTimeGetCurrent() - blockStarted)
-        return joined
+        return .translated(joined)
     }
 
     /// One history row per block, with the overlay origin (SPEC 5.3, 11).
@@ -326,16 +430,20 @@ final class OverlayTranslator {
     }
 
     private func prepare(items: [(index: Int, block: OCRBlock)]) {
-        let texts = queue.map(\.block.text)
         var keys: [String] = []
+        keys.reserveCapacity(items.count)
         for item in items {
-            let context = OverlayContext.context(forIndex: item.index, in: texts)
+            let context = OverlayContext.context(forIndex: item.index, in: readingOrderTexts)
             let glossary = GlossaryFilter.relevant(glossaryPairs, in: item.block.text)
+            let normalized = item.block.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let glossaryTag = glossary.map { "\($0.source)=\($0.target)" }.joined(separator: "\u{1F}")
             let value = Prepared(
-                context: context.isEmpty ? nil : context, glossary: glossary,
+                context: context.isEmpty ? nil : context,
+                glossary: glossary,
                 cacheKey: CacheKey.key(source: item.block.text, context: context.isEmpty ? nil : context,
                                        glossary: glossary, sourceLanguage: sourceLanguage,
-                                       targetLanguage: target, form: form, model: model)
+                                       targetLanguage: target, form: form, model: model),
+                dedupKey: "\(normalized)\u{1E}\(glossaryTag)"
             )
             prepared[item.index] = value
             keys.append(value.cacheKey)

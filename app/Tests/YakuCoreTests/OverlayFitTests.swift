@@ -242,6 +242,40 @@ struct OverlayFitTests {
             #expect(!OverlayTextFit.isLineStartForbidden(character), "\(character)")
         }
     }
+
+    @Test("binary search resolves optimal font scale more precisely than 5% steps")
+    func binarySearchPrecision() {
+        // Optimal scale is 0.83: linear 5% stepping would drop to 0.80, whereas
+        // binary search lands within 0.005 of 0.83.
+        let layout = OverlayTextFit.layout(
+            text: "text",
+            blockSize: CGSize(width: 300, height: 16.6),
+            originalFontSize: 10,
+            minimumScale: 0.7,
+            measure: { _, _, size in size * 2 }
+        )
+        #expect(abs(layout.scale - 0.83) < 0.005)
+        #expect(layout.overflow == 0)
+    }
+
+    @Test("overflowing blocks skip intermediate probes")
+    func overflowFastPath() {
+        var probes = 0
+        let layout = OverlayTextFit.layout(
+            text: "text",
+            blockSize: CGSize(width: 300, height: 5),
+            originalFontSize: 10,
+            minimumScale: 0.3,
+            measure: { _, _, size in
+                probes += 1
+                return size * 2
+            }
+        )
+        #expect(abs(layout.scale - 0.3) < 0.001)
+        #expect(layout.overflow > 0)
+        // Full size probe + floor probe + final height/oneLine probes (far fewer than 15 linear steps).
+        #expect(probes <= 5)
+    }
 }
 
 @Suite("Overlay block context")

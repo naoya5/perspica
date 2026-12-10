@@ -23,6 +23,13 @@ final class TranslationStore {
     /// The enabled glossary pairs, read once and kept until a glossary row
     /// changes. Every translation and every overlay block asks for them.
     private var enabledGlossaryMemo: [GlossaryPair]?
+    /// Pre-compiled Aho-Corasick matcher for `enabledGlossaryMemo`.
+    private var enabledGlossaryIndexMemo: GlossaryIndex?
+    /// Fast O(1) in-memory LRU cache consulted before SwiftData/SQLite.
+    private var memoryCache = MemoryLRUCache<String, String>(capacity: 1024)
+    /// Approximate persisted `CacheEntry` row count so `trimCache()` only
+    /// queries SQLite when the 5,000-row cap may have been exceeded.
+    private var persistedCacheCount: Int?
 
     init(location: URL? = nil, inMemory: Bool = false) {
         let made = Self.makeContainer(location: inMemory ? nil : (location ?? AppPaths.storeURL), inMemory: inMemory)
@@ -118,48 +125,74 @@ final class TranslationStore {
     func pruneHistory(olderThanDays days: Int) -> Int {
         guard days > 0 else { return 0 }
         let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
-        let descriptor = FetchDescriptor<HistoryItem>(predicate: #Predicate { $0.date < cutoff })
-        guard let old = try? context.fetch(descriptor), !old.isEmpty else { return 0 }
-        for item in old { context.delete(item) }
-        save()
-        AppLog.write("store: pruned \(old.count) history rows older than \(days) days")
-        return old.count
+        let predicate = #Predicate<HistoryItem> { $0.date < cutoff }
+        let count = (try? context.fetchCount(FetchDescriptor<HistoryItem>(predicate: predicate))) ?? 0
+        guard count > 0 else { return 0 }
+        do {
+            try context.delete(model: HistoryItem.self, where: predicate)
+            try context.save()
+            AppLog.write("store: pruned \(count) history rows older than \(days) days")
+            return count
+        } catch {
+            context.rollback()
+            AppLog.write("store: pruning history failed \(error)")
+            return 0
+        }
     }
 
     // MARK: cache
 
     func cached(key: String) -> String? {
+        if let hit = memoryCache.get(key) {
+            return hit
+        }
         guard let entry = entry(for: key) else { return nil }
         entry.lastUsed = Date()
-        save()
+        memoryCache.set(key, value: entry.target)
         return entry.target
     }
 
     func store(key: String, target: String) {
+        memoryCache.set(key, value: target)
         if let existing = entry(for: key) {
             existing.target = target
             existing.lastUsed = Date()
         } else {
             context.insert(CacheEntry(key: key, target: target, lastUsed: Date()))
+            if let count = persistedCacheCount {
+                persistedCacheCount = count + 1
+            }
         }
-        trimCache()
+        trimCacheIfNeeded()
         save()
     }
 
-    /// Looks up many keys with one fetch and one save. Keys without an entry
-    /// are absent from the result.
+    /// Looks up many keys with memory-first resolution and at most one SwiftData
+    /// fetch for the remaining misses. Keys without an entry are absent from the result.
     func cachedBatch(keys: [String]) -> [String: String] {
-        let unique = Array(Set(keys))
-        guard !unique.isEmpty else { return [:] }
-        let descriptor = FetchDescriptor<CacheEntry>(predicate: #Predicate { unique.contains($0.key) })
-        guard let entries = try? context.fetch(descriptor), !entries.isEmpty else { return [:] }
-        let now = Date()
+        guard !keys.isEmpty else { return [:] }
         var result: [String: String] = [:]
+        result.reserveCapacity(keys.count)
+        var missed: [String] = []
+        var seenMiss = Set<String>()
+
+        for key in keys {
+            if let hit = memoryCache.get(key) {
+                result[key] = hit
+            } else if seenMiss.insert(key).inserted {
+                missed.append(key)
+            }
+        }
+        guard !missed.isEmpty else { return result }
+
+        let descriptor = FetchDescriptor<CacheEntry>(predicate: #Predicate { missed.contains($0.key) })
+        guard let entries = try? context.fetch(descriptor), !entries.isEmpty else { return result }
+        let now = Date()
         for entry in entries {
             entry.lastUsed = now
+            memoryCache.set(entry.key, value: entry.target)
             result[entry.key] = entry.target
         }
-        save()
         return result
     }
 
@@ -167,11 +200,15 @@ final class TranslationStore {
     /// entry for the same key wins.
     func storeBatch(_ entries: [(key: String, target: String)]) {
         guard !entries.isEmpty else { return }
+        for (key, target) in entries {
+            memoryCache.set(key, value: target)
+        }
         let keys = Array(Set(entries.map(\.key)))
         let descriptor = FetchDescriptor<CacheEntry>(predicate: #Predicate { keys.contains($0.key) })
         var existing: [String: CacheEntry] = [:]
         for entry in (try? context.fetch(descriptor)) ?? [] { existing[entry.key] = entry }
         let now = Date()
+        var inserted = 0
         for (key, target) in entries {
             if let entry = existing[key] {
                 entry.target = target
@@ -180,9 +217,13 @@ final class TranslationStore {
                 let entry = CacheEntry(key: key, target: target, lastUsed: now)
                 context.insert(entry)
                 existing[key] = entry
+                inserted += 1
             }
         }
-        trimCache()
+        if inserted > 0, let count = persistedCacheCount {
+            persistedCacheCount = count + inserted
+        }
+        trimCacheIfNeeded()
         save()
     }
 
@@ -192,13 +233,16 @@ final class TranslationStore {
 
     @discardableResult
     func deleteAllCache() -> Bool {
+        memoryCache.removeAll()
         do {
             try context.delete(model: CacheEntry.self)
             try context.save()
+            persistedCacheCount = 0
             AppLog.write("store: deleted all cache rows")
             return true
         } catch {
             context.rollback()
+            persistedCacheCount = nil
             AppLog.write("store: deleting cache failed \(error)")
             return false
         }
@@ -210,13 +254,23 @@ final class TranslationStore {
         return (try? context.fetch(descriptor))?.first
     }
 
-    private func trimCache() {
+    private func trimCacheIfNeeded() {
+        let count: Int
+        if let cached = persistedCacheCount {
+            count = cached
+        } else {
+            count = (try? context.fetchCount(FetchDescriptor<CacheEntry>())) ?? 0
+            persistedCacheCount = count
+        }
+        guard count > Self.maximumCache else { return }
         var descriptor = FetchDescriptor<CacheEntry>(sortBy: [SortDescriptor(\.lastUsed, order: .forward)])
-        let total = (try? context.fetchCount(descriptor)) ?? 0
-        guard total > Self.maximumCache else { return }
-        descriptor.fetchLimit = total - Self.maximumCache
+        descriptor.fetchLimit = count - Self.maximumCache
         guard let oldest = try? context.fetch(descriptor) else { return }
-        for entry in oldest { context.delete(entry) }
+        for entry in oldest {
+            memoryCache.remove(entry.key)
+            context.delete(entry)
+        }
+        persistedCacheCount = max(0, count - oldest.count)
         AppLog.write("store: trimmed \(oldest.count) cache rows")
     }
 
@@ -227,10 +281,11 @@ final class TranslationStore {
     func seedGlossaryIfNeeded() {
         let count = glossaryCount
         guard count == 0 else { return }
-        for entry in GlossaryEntry.samples() { context.insert(entry) }
-        enabledGlossaryMemo = nil
+        let samples = GlossaryEntry.samples()
+        for entry in samples { context.insert(entry) }
+        invalidateGlossaryMemo()
         save()
-        AppLog.write("store: seeded \(GlossaryEntry.samples().count) glossary samples (disabled)")
+        AppLog.write("store: seeded \(samples.count) glossary samples (disabled)")
     }
 
     var glossaryCount: Int {
@@ -247,22 +302,48 @@ final class TranslationStore {
     /// The enabled entries, in table order, as the pairs the prompt uses.
     func enabledGlossaryPairs() -> [GlossaryPair] {
         if let enabledGlossaryMemo { return enabledGlossaryMemo }
-        let pairs = glossary().filter(\.enabled).map(\.pair)
+        let descriptor = FetchDescriptor<GlossaryEntry>(
+            predicate: #Predicate { $0.enabled },
+            sortBy: [SortDescriptor(\.sortOrder, order: .forward)]
+        )
+        let pairs = ((try? context.fetch(descriptor)) ?? []).map(\.pair)
         enabledGlossaryMemo = pairs
         return pairs
     }
 
+    /// Pre-compiled multi-pattern matcher for the enabled glossary entries.
+    func enabledGlossaryIndex() -> GlossaryIndex {
+        if let enabledGlossaryIndexMemo { return enabledGlossaryIndexMemo }
+        let index = GlossaryFilter.compile(enabledGlossaryPairs())
+        enabledGlossaryIndexMemo = index
+        return index
+    }
+
+    private func invalidateGlossaryMemo() {
+        enabledGlossaryMemo = nil
+        enabledGlossaryIndexMemo = nil
+    }
+
+    private func nextGlossarySortOrder() -> Int {
+        var descriptor = FetchDescriptor<GlossaryEntry>(
+            sortBy: [SortDescriptor(\.sortOrder, order: .reverse)]
+        )
+        descriptor.fetchLimit = 1
+        let maxOrder = (try? context.fetch(descriptor))?.first?.sortOrder ?? -1
+        return maxOrder + 1
+    }
+
     func addGlossaryEntry(source: String, target: String, enabled: Bool = true) -> GlossaryEntry {
-        let order = (glossary().map(\.sortOrder).max() ?? -1) + 1
+        let order = nextGlossarySortOrder()
         let entry = GlossaryEntry(source: source, target: target, enabled: enabled, sortOrder: order)
         context.insert(entry)
-        enabledGlossaryMemo = nil
+        invalidateGlossaryMemo()
         save()
         return entry
     }
 
     func addGlossaryEntries(_ rows: [GlossaryCSV.Row]) {
-        var order = (glossary().map(\.sortOrder).max() ?? -1) + 1
+        var order = nextGlossarySortOrder()
         for row in rows {
             context.insert(GlossaryEntry(
                 source: row.source,
@@ -272,14 +353,14 @@ final class TranslationStore {
             ))
             order += 1
         }
-        enabledGlossaryMemo = nil
+        invalidateGlossaryMemo()
         save()
         AppLog.write("store: imported \(rows.count) glossary rows")
     }
 
     func deleteGlossaryEntries(_ entries: [GlossaryEntry]) {
         for entry in entries { context.delete(entry) }
-        enabledGlossaryMemo = nil
+        invalidateGlossaryMemo()
         save()
     }
 
@@ -292,7 +373,7 @@ final class TranslationStore {
     /// Writes the table's new order (drag and drop in the glossary view).
     func reorderGlossary(_ entries: [GlossaryEntry]) {
         for (position, entry) in entries.enumerated() { entry.sortOrder = position }
-        enabledGlossaryMemo = nil
+        invalidateGlossaryMemo()
         save()
     }
 
@@ -318,10 +399,10 @@ final class TranslationStore {
 
     /// Flushes pending edits (the glossary table edits rows in place, and the
     /// PDF job's progress is written as it runs).
-    func saveNow() {
-        // Glossary rows are edited in place and then saved through here, so
-        // the memo cannot tell whether one of them changed.
-        enabledGlossaryMemo = nil
+    func saveNow(invalidatingGlossary: Bool = true) {
+        if invalidatingGlossary {
+            invalidateGlossaryMemo()
+        }
         save()
     }
 
@@ -329,6 +410,7 @@ final class TranslationStore {
         do {
             try context.save()
         } catch {
+            persistedCacheCount = nil
             AppLog.write("store: save failed \(error)")
         }
     }

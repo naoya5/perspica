@@ -33,20 +33,37 @@ public enum PDFTextRecovery {
         }
         guard !characters.isEmpty else { return 0 }
 
+        // Bucket characters by vertical band so each missing glyph checks only
+        // nearby lines instead of scanning the entire page.
+        let bucketHeight: CGFloat = 16
+        var buckets: [Int: [Int]] = [:]
+        buckets.reserveCapacity(characters.count / 4 + 1)
+        for (i, character) in characters.enumerated() {
+            let bucket = Int((character.box.midY / bucketHeight).rounded(.down))
+            buckets[bucket, default: []].append(i)
+        }
+
         var filled = 0
         for index in missing {
             let glyph = glyphs[index].bounds
             let center = CGPoint(x: glyph.midX, y: glyph.midY)
+            let searchRadius = max(glyph.height, 1) * 0.5
+            let lowBucket = Int(((center.y - searchRadius - 1) / bucketHeight).rounded(.down))
+            let highBucket = Int(((center.y + searchRadius + 1) / bucketHeight).rounded(.down))
             // The character box that contains the glyph centre, else the nearest one close by.
             var best: (distance: CGFloat, text: String)?
-            for character in characters {
-                if character.box.insetBy(dx: -0.5, dy: -0.5).contains(center) {
-                    best = (0, character.text)
-                    break
-                }
-                let distance = hypot(character.box.midX - center.x, character.box.midY - center.y)
-                if distance < max(glyph.height, 1) * 0.5, distance < (best?.distance ?? .infinity) {
-                    best = (distance, character.text)
+            outer: for bucket in lowBucket...highBucket {
+                guard let indices = buckets[bucket] else { continue }
+                for charIndex in indices {
+                    let character = characters[charIndex]
+                    if character.box.insetBy(dx: -0.5, dy: -0.5).contains(center) {
+                        best = (0, character.text)
+                        break outer
+                    }
+                    let distance = hypot(character.box.midX - center.x, character.box.midY - center.y)
+                    if distance < searchRadius, distance < (best?.distance ?? .infinity) {
+                        best = (distance, character.text)
+                    }
                 }
             }
             if let best {

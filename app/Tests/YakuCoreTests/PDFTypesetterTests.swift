@@ -186,6 +186,27 @@ struct PDFTypesetterTests {
         #expect(result.usedRect.width < box.width)
     }
 
+    @Test("right-aligned text stays flush against the right edge of the box")
+    func rightAlignment() {
+        let box = CGRect(x: 100, y: 600, width: 300, height: 40)
+        let input = input([.text("右揃えの日付")], box: box, fontSize: 12, lineCount: 1,
+                          alignment: .right)
+        let result = PDFTypesetter.layout(input)
+        #expect(abs(box.maxX - result.usedRect.maxX) <= 1)
+        #expect(result.usedRect.minX > box.minX + 100)
+    }
+
+    @Test("narrow cell shrinks font instead of silently dropping characters")
+    func narrowBoxNoSilentTruncation() {
+        // A 10 pt wide cell cannot fit a 16 pt Japanese glyph without shrinking.
+        let box = CGRect(x: 72, y: 500, width: 10, height: 80)
+        let input = input([.text("日本語テスト")], box: box, maxBox: box, fontSize: 16, lineCount: 6)
+        let result = PDFTypesetter.layout(input)
+        #expect(result.fontSize <= 10)
+        #expect(!result.overflowed)
+        #expect(result.usedRect.width <= box.width + 0.5)
+    }
+
     @Test("the line advance follows the original leading within the allowed range")
     func lineSpacing() {
         let tight = input([.text(String(Self.abstract.prefix(120)))],
@@ -299,6 +320,24 @@ struct PDFTypesetterTests {
         #expect(isInside(ink, box, tolerance: 1))
         #expect(ink.minX - box.minX <= 8)
         #expect(box.maxY - ink.maxY <= 8)
+    }
+
+    @Test("a paragraph boxed in by a formula below keeps its line count at a mild shrink")
+    func boxedParagraphKeepsItsLines() {
+        // Page 6 of the Attention paper: four 10 pt lines with a display formula
+        // right below, so the text cannot grow downwards. The paragraph box is the
+        // glyph extent, (lines - 1) × leading + font size. The translation needs four
+        // lines too and must fit them within the 85% shrink, not drop to a smaller
+        // size with fewer lines than its neighbours.
+        let text = "ここでposは位置、iは次元である。すなわち、位置エンコーディングの各次元は正弦波に対応する。"
+            + "波長は2πから10000·2πまでの等比数列をなす。この関数を採用したのは、任意の固定オフセットk, "
+            + "PEpos+kを線形関数として表現できるため、モデルが相対位置によるアテンションを容易に学習できる"
+            + "という仮説に基づいたためである。"
+        let box = CGRect(x: 107.641, y: 371.168, width: 396.702, height: 43.526)
+        let result = PDFTypesetter.layout(input([.text(text)], box: box, maxBox: box,
+                                                fontSize: 10, lineCount: 4))
+        #expect(result.fontSize >= 8.5)
+        #expect(!result.overflowed)
     }
 
     @Test("the context state is unchanged after drawing")

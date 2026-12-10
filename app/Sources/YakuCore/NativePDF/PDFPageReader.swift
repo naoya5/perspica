@@ -34,6 +34,50 @@ public enum PDFPageReader {
         return PDFPageReading(content: interpreted, formStreams: registry.formStreams)
     }
 
+    /// Extracts all CoreGraphics-backed page data into a `Sendable` snapshot so
+    /// font decoding, content interpretation, and layout analysis can run in parallel.
+    static func snapshot(_ page: CGPDFPage, index: Int) -> PDFPageSnapshot {
+        let content = PDFRewriter.content(of: page)
+        let mediaBox = page.getBoxRect(.mediaBox)
+        let cropBox = NativePDFTranslator.effectiveCropBox(of: page)
+        let resources = NativePDFTranslator.inheritedDictionary("Resources", of: page)
+        let fonts = resources.map { PDFFontReader.fonts(in: $0) } ?? [:]
+        let kinds = resources.map { NativePDFTranslator.xobjectKinds(in: $0) } ?? [:]
+        let builder = PDFSnapshotFormBuilder(pageContent: content)
+        let formNames = builder.collect(from: resources, depth: 0)
+        return PDFPageSnapshot(
+            index: index,
+            mediaBox: mediaBox,
+            cropBox: cropBox,
+            streams: builder.streams,
+            fonts: fonts,
+            xobjectKinds: kinds,
+            formNames: formNames,
+            forms: builder.forms,
+            formStreamKeys: builder.formStreamKeys
+        )
+    }
+
+    /// Pure-Swift interpretation of a `PDFPageSnapshot`. Safe to call concurrently
+    /// across pages from a `TaskGroup`.
+    static func interpret(_ snapshot: PDFPageSnapshot) -> PDFPageContent {
+        let decoders = snapshot.fonts.mapValues { PDFFontDecoder($0) as any PDFCharDecoding }
+        let formDecoders = snapshot.forms.mapValues { form in
+            form.fonts.mapValues { PDFFontDecoder($0) as any PDFCharDecoding }
+        }
+        let resolver = PDFSnapshotFormResolver(forms: snapshot.forms,
+                                               formDecoders: formDecoders,
+                                               names: snapshot.formNames)
+        var interpreted = PDFContentInterpreter.interpret(
+            snapshot.streams.first ?? [],
+            fonts: decoders,
+            xobjectKinds: snapshot.xobjectKinds,
+            resolver: resolver
+        )
+        interpreted.streams = snapshot.streams
+        return interpreted
+    }
+
     /// The form XObjects of one resource scope, keyed by resource name.
     static func formStreams(in resources: CGPDFDictionaryRef?) -> [String: CGPDFStreamRef] {
         guard let resources, let xobjects = dictionary(resources, "XObject") else { return [:] }
@@ -94,6 +138,7 @@ private final class PDFFormRegistry {
         var index: Int
         var content: [UInt8]
         var matrix: CGAffineTransform
+        var bbox: CGRect?
         var fonts: [String: any PDFCharDecoding]
         var xobjectKinds: [String: PDFGraphic.Kind]
         /// The form's own resources, nil when it has none.
@@ -112,6 +157,7 @@ private final class PDFFormRegistry {
     func source(for stream: CGPDFStreamRef) -> PDFFormSource? {
         guard let form = read(stream) else { return nil }
         return PDFFormSource(index: form.index, content: form.content, matrix: form.matrix,
+                             bbox: form.bbox,
                              fonts: form.fonts, xobjectKinds: form.xobjectKinds,
                              resolver: form.resources.map { PDFFormResolver(registry: self, resources: $0) })
     }
@@ -132,6 +178,7 @@ private final class PDFFormRegistry {
             index: index,
             content: content,
             matrix: Self.matrix(dictionary),
+            bbox: Self.bbox(dictionary),
             fonts: resources.map { PDFFontReader.fonts(in: $0).mapValues { PDFFontDecoder($0) } } ?? [:],
             xobjectKinds: resources.map { NativePDFTranslator.xobjectKinds(in: $0) } ?? [:],
             resources: resources
@@ -141,7 +188,7 @@ private final class PDFFormRegistry {
     }
 
     /// The /Matrix of a form, which is the identity when the entry is absent.
-    private static func matrix(_ dictionary: CGPDFDictionaryRef) -> CGAffineTransform {
+    static func matrix(_ dictionary: CGPDFDictionaryRef) -> CGAffineTransform {
         var array: CGPDFArrayRef? = nil
         guard CGPDFDictionaryGetArray(dictionary, "Matrix", &array), let array,
               CGPDFArrayGetCount(array) >= 6 else { return .identity }
@@ -153,5 +200,118 @@ private final class PDFFormRegistry {
         }
         return CGAffineTransform(a: values[0], b: values[1], c: values[2],
                                  d: values[3], tx: values[4], ty: values[5])
+    }
+
+    /// The /BBox of a form, or nil when absent or malformed.
+    static func bbox(_ dictionary: CGPDFDictionaryRef) -> CGRect? {
+        var array: CGPDFArrayRef? = nil
+        guard CGPDFDictionaryGetArray(dictionary, "BBox", &array), let array,
+              CGPDFArrayGetCount(array) >= 4 else { return nil }
+        var values: [CGFloat] = []
+        for index in 0..<4 {
+            var value: CGPDFReal = 0
+            guard CGPDFArrayGetNumber(array, index, &value) else { return nil }
+            values.append(CGFloat(value))
+        }
+        let rect = CGRect(x: min(values[0], values[2]), y: min(values[1], values[3]),
+                          width: abs(values[2] - values[0]), height: abs(values[3] - values[1]))
+        return rect.width > 0 && rect.height > 0 ? rect : nil
+    }
+}
+
+/// Pure `Sendable` snapshot of one page's streams, fonts and form XObjects for parallel analysis.
+struct PDFPageSnapshot: Sendable {
+    struct Form: Sendable {
+        var index: Int
+        var content: [UInt8]
+        var matrix: CGAffineTransform
+        var bbox: CGRect?
+        var fonts: [String: PDFFontDescription]
+        var xobjectKinds: [String: PDFGraphic.Kind]
+        /// Resource name -> stream index, nil when the form has no /Resources dictionary.
+        var formNames: [String: Int]?
+    }
+
+    var index: Int
+    var mediaBox: CGRect
+    var cropBox: CGRect
+    var streams: [[UInt8]]
+    var fonts: [String: PDFFontDescription]
+    var xobjectKinds: [String: PDFGraphic.Kind]
+    var formNames: [String: Int]
+    var forms: [Int: Form]
+    var formStreamKeys: [Int: UInt]
+}
+
+private final class PDFSnapshotFormBuilder {
+    private var seen: [UnsafeRawPointer: Int] = [:]
+    private(set) var streams: [[UInt8]]
+    private(set) var forms: [Int: PDFPageSnapshot.Form] = [:]
+    private(set) var formStreamKeys: [Int: UInt] = [:]
+
+    init(pageContent: [UInt8]) {
+        streams = [pageContent]
+    }
+
+    func collect(from resources: CGPDFDictionaryRef?, depth: Int) -> [String: Int] {
+        guard depth < 8 else { return [:] }
+        let entries = PDFPageReader.formStreams(in: resources)
+        var names: [String: Int] = [:]
+        names.reserveCapacity(entries.count)
+        for (name, stream) in entries {
+            if let index = read(stream, depth: depth) {
+                names[name] = index
+            }
+        }
+        return names
+    }
+
+    private func read(_ stream: CGPDFStreamRef, depth: Int) -> Int? {
+        let key = unsafeBitCast(stream, to: UnsafeRawPointer.self)
+        if let existing = seen[key] { return existing }
+        guard let dictionary = CGPDFStreamGetDictionary(stream) else { return nil }
+        var format = CGPDFDataFormat.raw
+        guard let bytes = CGPDFStreamCopyData(stream, &format) else { return nil }
+
+        let index = streams.count
+        let content = [UInt8](bytes as Data)
+        streams.append(content)
+        seen[key] = index
+        formStreamKeys[index] = UInt(bitPattern: key)
+
+        let resources = PDFPageReader.dictionary(dictionary, "Resources")
+        let nestedNames = resources.map { collect(from: $0, depth: depth + 1) }
+        forms[index] = PDFPageSnapshot.Form(
+            index: index,
+            content: content,
+            matrix: PDFFormRegistry.matrix(dictionary),
+            bbox: PDFFormRegistry.bbox(dictionary),
+            fonts: resources.map { PDFFontReader.fonts(in: $0) } ?? [:],
+            xobjectKinds: resources.map { NativePDFTranslator.xobjectKinds(in: $0) } ?? [:],
+            formNames: nestedNames
+        )
+        return index
+    }
+}
+
+private struct PDFSnapshotFormResolver: PDFFormResolving {
+    let forms: [Int: PDFPageSnapshot.Form]
+    let formDecoders: [Int: [String: any PDFCharDecoding]]
+    let names: [String: Int]
+
+    func form(named name: String) -> PDFFormSource? {
+        guard let index = names[name], let form = forms[index] else { return nil }
+        let nested = form.formNames.map {
+            PDFSnapshotFormResolver(forms: forms, formDecoders: formDecoders, names: $0)
+        }
+        return PDFFormSource(
+            index: form.index,
+            content: form.content,
+            matrix: form.matrix,
+            bbox: form.bbox,
+            fonts: formDecoders[index] ?? [:],
+            xobjectKinds: form.xobjectKinds,
+            resolver: nested
+        )
     }
 }

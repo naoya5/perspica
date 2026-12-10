@@ -93,5 +93,8 @@ final class TextRevealDriver {
             return
         }
         revealed = min(Double(target), revealed + rate / Self.tickRate)
+        if revealed >= Double(target) {
+            stopTimer()
+        }
     }
 }

@@ -397,6 +397,32 @@ struct PDFContentInterpreterTests {
         #expect(page.glyphs.map(\.fontName) == ["Stub"])
     }
 
+    @Test("a form with a BBox records its transformed BBox instead of a unit square")
+    func formBBoxBounds() {
+        let form = PDFFormSource(index: 1,
+                                 content: Array("BT /F1 10 Tf 0 0 Td (A) Tj ET".utf8),
+                                 matrix: CGAffineTransform(translationX: 10, y: 20),
+                                 bbox: CGRect(x: 0, y: 0, width: 100, height: 50))
+        let page = PDFContentInterpreter.interpret(
+            Array("q 2 0 0 2 5 5 cm /Fm1 Do Q".utf8), fonts: stubFonts,
+            xobjectKinds: ["Fm1": .form], resolver: StubResolver(forms: ["Fm1": form]))
+        #expect(page.graphics.count == 1)
+        #expect(page.graphics[0].kind == .form)
+        #expect(page.graphics[0].bounds == CGRect(x: 25, y: 45, width: 200, height: 100))
+    }
+
+    @Test("a form does not leak its text matrix back into the drawing stream")
+    func formIsolatesTextMatrix() {
+        let form = PDFFormSource(index: 1, content: Array("BT /F1 10 Tf 1 0 0 1 999 999 Tm (X) Tj ET".utf8))
+        let page = PDFContentInterpreter.interpret(
+            Array("BT /F1 10 Tf 10 20 Td (A) Tj /Fm1 Do (B) Tj ET".utf8),
+            fonts: stubFonts, xobjectKinds: ["Fm1": .form],
+            resolver: StubResolver(forms: ["Fm1": form]))
+        #expect(page.glyphs.map(\.unicode) == ["A", "X", "B"])
+        #expect(page.glyphs[0].origin == CGPoint(x: 10, y: 20))
+        #expect(page.glyphs[2].origin == CGPoint(x: 15, y: 20))
+    }
+
     @Test("malformed operands are ignored instead of crashing")
     func malformedInput() {
         let page = interpret("BT Tj Q Q 1 2 cm 3 Tf (A) Tj ET")

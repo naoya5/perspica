@@ -13,6 +13,8 @@ public struct PDFFormSource {
     public var content: [UInt8]
     /// The form's /Matrix, which maps form space to the space of the `Do` that drew it.
     public var matrix: CGAffineTransform
+    /// The form's /BBox in form space, when declared in the form dictionary.
+    public var bbox: CGRect?
     /// Font decoders of the form's own /Resources /Font.
     public var fonts: [String: any PDFCharDecoding]
     /// What the form's own XObject resources draw.
@@ -22,12 +24,14 @@ public struct PDFFormSource {
     public var resolver: (any PDFFormResolving)?
 
     public init(index: Int, content: [UInt8], matrix: CGAffineTransform = .identity,
+                bbox: CGRect? = nil,
                 fonts: [String: any PDFCharDecoding] = [:],
                 xobjectKinds: [String: PDFGraphic.Kind] = [:],
                 resolver: (any PDFFormResolving)? = nil) {
         self.index = index
         self.content = content
         self.matrix = matrix
+        self.bbox = bbox
         self.fonts = fonts
         self.xobjectKinds = xobjectKinds
         self.resolver = resolver
@@ -199,11 +203,6 @@ private struct FallbackFontDecoder: PDFCharDecoding {
     }
 }
 
-private enum ShowItem {
-    case string([UInt8])
-    case adjust(CGFloat)
-}
-
 private struct Interpreter {
     var fonts: [String: any PDFCharDecoding]
     var xobjectKinds: [String: PDFGraphic.Kind]
@@ -305,53 +304,61 @@ private struct Interpreter {
         case "T*":
             moveLine(tx: 0, ty: -gstate.text.leading)
         case "Tc":
-            if let value = numberOperands.first { gstate.text.charSpacing = value }
+            if let value = firstNumber { gstate.text.charSpacing = value }
         case "Tw":
-            if let value = numberOperands.first { gstate.text.wordSpacing = value }
+            if let value = firstNumber { gstate.text.wordSpacing = value }
         case "Tz":
-            if let value = numberOperands.first { gstate.text.horizontalScaling = value / 100 }
+            if let value = firstNumber { gstate.text.horizontalScaling = value / 100 }
         case "TL":
-            if let value = numberOperands.first { gstate.text.leading = value }
+            if let value = firstNumber { gstate.text.leading = value }
         case "Tf":
             if let font = nameOperand { gstate.text.fontName = font }
-            if let size = numberOperands.last { gstate.text.fontSize = size }
+            if let size = lastNumber { gstate.text.fontSize = size }
         case "Tr":
             // Render modes are small integers; a wild value must not trap the
             // conversion, so only a finite value in range is accepted.
-            if let value = numberOperands.first, value.isFinite, value >= 0, value <= 255 {
+            if let value = firstNumber, value.isFinite, value >= 0, value <= 255 {
                 gstate.text.renderMode = Int(value)
             }
         case "Ts":
-            if let value = numberOperands.first { gstate.text.rise = value }
+            if let value = firstNumber { gstate.text.rise = value }
         case "Tj", "TJ":
-            show(showItems(), op: name, range: range)
+            show(op: name, range: range)
         case "'":
             moveLine(tx: 0, ty: -gstate.text.leading)
-            show(showItems(), op: name, range: range)
+            show(op: name, range: range)
         case "\"":
-            let numbers = numberOperands
-            if numbers.count >= 2 {
-                gstate.text.wordSpacing = numbers[0]
-                gstate.text.charSpacing = numbers[1]
+            if let (aw, ac) = firstTwoNumbers() {
+                gstate.text.wordSpacing = aw
+                gstate.text.charSpacing = ac
             }
             moveLine(tx: 0, ty: -gstate.text.leading)
-            show(showItems(), op: name, range: range)
+            show(op: name, range: range)
         case "g", "rg", "k":
-            if let color = Self.deviceColor(numberOperands) { gstate.fillColor = color }
+            if let color = deviceColorFromOperands() { gstate.fillColor = color }
         case "sc", "scn":
             // Pattern names and other color spaces with more components are not followed;
             // one, three or four numbers are read as gray, RGB or CMYK.
-            if let color = Self.deviceColor(numberOperands) { gstate.fillColor = color }
+            if let color = deviceColorFromOperands() { gstate.fillColor = color }
         case "cs":
             // The initial color of every device and most other spaces is black.
             gstate.fillColor = .black
         case "Do":
             if let name = nameOperand {
                 let kind = xobjectKinds[name] ?? .image
-                addXObject(kind)
-                // The form's own content is drawn at this point of the stream,
-                // so its glyphs belong to the page exactly like the page's own.
-                if kind == .form, let source = resolver?.form(named: name) { drawForm(source) }
+                if kind == .form, let source = resolver?.form(named: name) {
+                    if let bbox = source.bbox {
+                        let bounds = bbox.applying(source.matrix.concatenating(gstate.ctm))
+                        graphics.append(PDFGraphic(kind: .form, bounds: bounds, stream: stream))
+                    } else {
+                        addXObject(.form)
+                    }
+                    // The form's own content is drawn at this point of the stream,
+                    // so its glyphs belong to the page exactly like the page's own.
+                    drawForm(source)
+                } else {
+                    addXObject(kind)
+                }
             }
         case "m", "l", "c", "v", "y", "re", "h", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n":
             performPath(name, range: range)
@@ -366,27 +373,24 @@ private struct Interpreter {
         case "m", "l":
             if let (x, y) = pairOperand() { pathPoints.append(CGPoint(x: x, y: y)) }
         case "c":
-            if let numbers = lastNumbers(6) {
-                for index in stride(from: 0, to: 6, by: 2) {
-                    pathPoints.append(CGPoint(x: numbers[index], y: numbers[index + 1]))
-                }
+            if let (x1, y1, x2, y2, x3, y3) = sixNumbers() {
+                pathPoints.append(CGPoint(x: x1, y: y1))
+                pathPoints.append(CGPoint(x: x2, y: y2))
+                pathPoints.append(CGPoint(x: x3, y: y3))
             }
         case "v", "y":
             // The first control point of `v` is the current point, which is
             // already part of the path; the remaining points are the operands.
-            if let numbers = lastNumbers(4) {
-                pathPoints.append(CGPoint(x: numbers[0], y: numbers[1]))
-                pathPoints.append(CGPoint(x: numbers[2], y: numbers[3]))
+            if let (x1, y1, x2, y2) = quadOperand() {
+                pathPoints.append(CGPoint(x: x1, y: y1))
+                pathPoints.append(CGPoint(x: x2, y: y2))
             }
         case "re":
-            if let numbers = lastNumbers(4) {
-                let x = numbers[0], y = numbers[1], width = numbers[2], height = numbers[3]
-                pathPoints.append(contentsOf: [
-                    CGPoint(x: x, y: y),
-                    CGPoint(x: x + width, y: y),
-                    CGPoint(x: x + width, y: y + height),
-                    CGPoint(x: x, y: y + height),
-                ])
+            if let (x, y, width, height) = quadOperand() {
+                pathPoints.append(CGPoint(x: x, y: y))
+                pathPoints.append(CGPoint(x: x + width, y: y))
+                pathPoints.append(CGPoint(x: x + width, y: y + height))
+                pathPoints.append(CGPoint(x: x, y: y + height))
             }
         case "h":
             // The closing line ends at the subpath start, which is recorded already.
@@ -404,11 +408,18 @@ private struct Interpreter {
 
     // MARK: - Operands
 
-    private var numberOperands: [CGFloat] {
-        operands.compactMap {
-            if case .number(let value) = $0.kind { return CGFloat(value) }
-            return nil
+    private var firstNumber: CGFloat? {
+        for token in operands {
+            if case .number(let value) = token.kind { return CGFloat(value) }
         }
+        return nil
+    }
+
+    private var lastNumber: CGFloat? {
+        for token in operands.reversed() {
+            if case .number(let value) = token.kind { return CGFloat(value) }
+        }
+        return nil
     }
 
     private var nameOperand: String? {
@@ -418,41 +429,95 @@ private struct Interpreter {
         return nil
     }
 
-    private func lastNumbers(_ count: Int) -> [CGFloat]? {
-        let numbers = numberOperands
-        guard numbers.count >= count else { return nil }
-        return Array(numbers.suffix(count))
+    private func firstTwoNumbers() -> (CGFloat, CGFloat)? {
+        var first: CGFloat?
+        for token in operands {
+            if case .number(let value) = token.kind {
+                if let a = first { return (a, CGFloat(value)) }
+                first = CGFloat(value)
+            }
+        }
+        return nil
     }
 
     private func pairOperand() -> (CGFloat, CGFloat)? {
-        guard let numbers = lastNumbers(2) else { return nil }
-        return (numbers[0], numbers[1])
+        var n1: CGFloat = 0
+        var n0: CGFloat = 0
+        var found = 0
+        for token in operands.reversed() {
+            if case .number(let value) = token.kind {
+                if found == 0 { n1 = CGFloat(value) }
+                else { n0 = CGFloat(value); return (n0, n1) }
+                found += 1
+            }
+        }
+        return nil
+    }
+
+    private func quadOperand() -> (CGFloat, CGFloat, CGFloat, CGFloat)? {
+        var n3: CGFloat = 0, n2: CGFloat = 0, n1: CGFloat = 0
+        var found = 0
+        for token in operands.reversed() {
+            if case .number(let value) = token.kind {
+                switch found {
+                case 0: n3 = CGFloat(value)
+                case 1: n2 = CGFloat(value)
+                case 2: n1 = CGFloat(value)
+                default: return (CGFloat(value), n1, n2, n3)
+                }
+                found += 1
+            }
+        }
+        return nil
+    }
+
+    private func sixNumbers() -> (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat)? {
+        var n5: CGFloat = 0, n4: CGFloat = 0, n3: CGFloat = 0, n2: CGFloat = 0, n1: CGFloat = 0
+        var found = 0
+        for token in operands.reversed() {
+            if case .number(let value) = token.kind {
+                switch found {
+                case 0: n5 = CGFloat(value)
+                case 1: n4 = CGFloat(value)
+                case 2: n3 = CGFloat(value)
+                case 3: n2 = CGFloat(value)
+                case 4: n1 = CGFloat(value)
+                default: return (CGFloat(value), n1, n2, n3, n4, n5)
+                }
+                found += 1
+            }
+        }
+        return nil
     }
 
     private func matrixOperand() -> CGAffineTransform? {
-        guard let numbers = lastNumbers(6) else { return nil }
-        return CGAffineTransform(a: numbers[0], b: numbers[1], c: numbers[2],
-                                 d: numbers[3], tx: numbers[4], ty: numbers[5])
+        guard let (a, b, c, d, tx, ty) = sixNumbers() else { return nil }
+        return CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
     }
 
-    private func showItems() -> [ShowItem] {
-        var items: [ShowItem] = []
-        var inArray = false
+    private func deviceColorFromOperands() -> PDFColor? {
+        var c0: CGFloat = 0, c1: CGFloat = 0, c2: CGFloat = 0, c3: CGFloat = 0
+        var count = 0
         for token in operands {
-            switch token.kind {
-            case .arrayStart:
-                inArray = true
-            case .arrayEnd:
-                inArray = false
-            case .string(let bytes):
-                items.append(.string(bytes))
-            case .number(let value) where inArray:
-                items.append(.adjust(CGFloat(value)))
-            default:
-                break
+            if case .number(let value) = token.kind {
+                let clamped = min(max(CGFloat(value), 0), 1)
+                switch count {
+                case 0: c0 = clamped
+                case 1: c1 = clamped
+                case 2: c2 = clamped
+                case 3: c3 = clamped
+                default: return nil
+                }
+                count += 1
             }
         }
-        return items
+        switch count {
+        case 1: return PDFColor(red: c0, green: c0, blue: c0)
+        case 3: return PDFColor(red: c0, green: c1, blue: c2)
+        case 4: return PDFColor(red: (1 - c0) * (1 - c3), green: (1 - c1) * (1 - c3),
+                                blue: (1 - c2) * (1 - c3))
+        default: return nil
+        }
     }
 
     // MARK: - Text
@@ -462,51 +527,71 @@ private struct Interpreter {
         textMatrix = textLineMatrix
     }
 
-    private mutating func show(_ items: [ShowItem], op: String, range: Range<Int>) {
+    private mutating func show(op: String, range: Range<Int>) {
         let opIndex = showOps.count
         let glyphStart = glyphs.count
-        for item in items {
-            switch item {
-            case .adjust(let amount):
+        let text = gstate.text
+        let decoder = fonts[text.fontName] ?? FallbackFontDecoder(fontName: text.fontName)
+        let fontName = decoder.fontName
+        let style = decoder.style
+        let ctm = gstate.ctm
+        let fillColor = gstate.fillColor
+
+        // Linear part of textMatrix x CTM is constant across a Tj/TJ operator
+        // because adjustments and glyph advances only translate along text x.
+        let combA = textMatrix.a * ctm.a + textMatrix.b * ctm.c
+        let combB = textMatrix.a * ctm.b + textMatrix.b * ctm.d
+        let combC = textMatrix.c * ctm.a + textMatrix.d * ctm.c
+        let combD = textMatrix.c * ctm.b + textMatrix.d * ctm.d
+
+        let verticalX = text.fontSize < 0 ? -combC : combC
+        let verticalY = text.fontSize < 0 ? -combD : combD
+        let fontSize = abs(text.fontSize) * hypot(verticalX, verticalY)
+        let horizScale = hypot(combA, combB)
+        let upright = Self.isUpright(horizontal: CGPoint(x: combA, y: combB),
+                                     vertical: CGPoint(x: verticalX, y: verticalY))
+        let riseX = text.rise * combC
+        let riseY = text.rise * combD
+        let scaleFactor = text.fontSize * text.horizontalScaling
+
+        var inArray = false
+        for token in operands {
+            switch token.kind {
+            case .arrayStart:
+                inArray = true
+            case .arrayEnd:
+                inArray = false
+            case .number(let amount) where inArray:
                 // A TJ number moves the pen back by n/1000 em, without spacing.
-                let tx = -amount / 1000 * gstate.text.fontSize * gstate.text.horizontalScaling
-                textMatrix = CGAffineTransform(translationX: tx, y: 0).concatenating(textMatrix)
+                let tx = -CGFloat(amount) / 1000 * scaleFactor
+                textMatrix.tx += tx * textMatrix.a
+                textMatrix.ty += tx * textMatrix.b
             case .string(let bytes):
-                let decoder = fonts[gstate.text.fontName] ?? FallbackFontDecoder(fontName: gstate.text.fontName)
-                for char in decoder.decode(bytes) {
-                    appendGlyph(char, decoder: decoder, opIndex: opIndex)
+                let decoded = decoder.decode(bytes)
+                glyphs.reserveCapacity(glyphs.count + decoded.count)
+                for char in decoded {
+                    let originX = riseX + textMatrix.tx * ctm.a + textMatrix.ty * ctm.c + ctm.tx
+                    let originY = riseY + textMatrix.tx * ctm.b + textMatrix.ty * ctm.d + ctm.ty
+                    // Section 9.4.4: tx = ((w0 * Tfs) + Tc + (isWordSpace ? Tw : 0)) * Th.
+                    let tx = (char.width * text.fontSize + text.charSpacing
+                        + (char.isWordSpace ? text.wordSpacing : 0)) * text.horizontalScaling
+                    let advance = tx * horizScale
+                    glyphs.append(PDFGlyph(unicode: char.unicode,
+                                           origin: CGPoint(x: originX, y: originY),
+                                           advance: advance,
+                                           fontSize: fontSize, fontName: fontName, style: style,
+                                           opIndex: opIndex, renderMode: text.renderMode,
+                                           isUpright: upright,
+                                           color: fillColor))
+                    textMatrix.tx += tx * textMatrix.a
+                    textMatrix.ty += tx * textMatrix.b
                 }
+            default:
+                break
             }
         }
         showOps.append(PDFShowOp(byteRange: range, op: op, glyphRange: glyphStart..<glyphs.count,
                                  stream: stream))
-    }
-
-    private mutating func appendGlyph(_ char: PDFDecodedChar, decoder: any PDFCharDecoding, opIndex: Int) {
-        let text = gstate.text
-        let combined = textMatrix.concatenating(gstate.ctm)
-        // Trm = [Tfs*Th 0 0; 0 Tfs 0; 0 Ts 1] x Tm x CTM.
-        let scale = CGAffineTransform(a: text.fontSize * text.horizontalScaling, b: 0,
-                                      c: 0, d: text.fontSize, tx: 0, ty: text.rise)
-        let origin = CGPoint.zero.applying(scale.concatenating(combined))
-
-        let linear = CGAffineTransform(a: combined.a, b: combined.b, c: combined.c, d: combined.d,
-                                       tx: 0, ty: 0)
-        let vertical = CGPoint(x: 0, y: 1).applying(linear)
-        let horizontal = CGPoint(x: 1, y: 0).applying(linear)
-        let fontSize = text.fontSize * hypot(vertical.x, vertical.y)
-
-        // Section 9.4.4: tx = ((w0 * Tfs) + Tc + (isWordSpace ? Tw : 0)) * Th.
-        let tx = (char.width * text.fontSize + text.charSpacing
-            + (char.isWordSpace ? text.wordSpacing : 0)) * text.horizontalScaling
-        let advance = tx * hypot(horizontal.x, horizontal.y)
-
-        glyphs.append(PDFGlyph(unicode: char.unicode, origin: origin, advance: advance,
-                               fontSize: fontSize, fontName: decoder.fontName, style: decoder.style,
-                               opIndex: opIndex, renderMode: text.renderMode,
-                               isUpright: Self.isUpright(horizontal: horizontal, vertical: vertical),
-                               color: gstate.fillColor))
-        textMatrix = CGAffineTransform(translationX: tx, y: 0).concatenating(textMatrix)
     }
 
     static func deviceColor(_ components: [CGFloat]) -> PDFColor? {
@@ -543,6 +628,8 @@ private struct Interpreter {
 
         let savedState = gstate
         let parentStates = savedStates
+        let savedTextMatrix = textMatrix
+        let savedTextLineMatrix = textLineMatrix
         // The sentinel absorbs a stray Q in the form's own content.
         savedStates.append(gstate)
         let savedFonts = fonts
@@ -552,6 +639,8 @@ private struct Interpreter {
 
         formStack.append(source.index)
         gstate.ctm = source.matrix.concatenating(gstate.ctm)
+        textMatrix = .identity
+        textLineMatrix = .identity
         // A form with no resources of its own is damaged, but its text still
         // reads when the resources of the stream that drew it are used.
         if !source.fonts.isEmpty { fonts = source.fonts }
@@ -568,6 +657,8 @@ private struct Interpreter {
         // A form may leave q/Q unbalanced; the drawing stream must not inherit that.
         savedStates = parentStates
         gstate = savedState
+        textMatrix = savedTextMatrix
+        textLineMatrix = savedTextLineMatrix
     }
 
     private mutating func paintPath(byteRange: Range<Int>) {

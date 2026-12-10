@@ -106,8 +106,10 @@ public enum LanguageCatalog {
     /// the source slot uses.
     public static func shortCode(for code: String?) -> String {
         guard let code, !code.isEmpty else { return automaticName }
-        let base = code.split(separator: "-").first.map(String.init) ?? code
-        return base.uppercased()
+        if let dash = code.firstIndex(of: "-") {
+            return code[..<dash].uppercased()
+        }
+        return code.uppercased()
     }
 
     public static let frequent: [Language] = frequentCodes.compactMap { byCode[$0] }
@@ -123,26 +125,32 @@ public enum LanguageCatalog {
             .sorted { $0.japaneseName.localizedStandardCompare($1.japaneseName) == .orderedAscending }
     }()
 
+    /// Legacy and alternate BCP-47 tags `NLLanguageRecognizer` can emit.
+    private static let aliases: [String: String] = [
+        "iw": "he",
+        "in": "id",
+        "ji": "yi",
+        "fil": "tl",
+        "cmn": "zh-hans",
+        "zh-cn": "zh-hans",
+        "zh-sg": "zh-hans",
+        "zh-tw": "zh-hant",
+        "zh-hk": "zh-hant",
+        "zh-mo": "zh-hant",
+        "nb": "no",
+    ]
+
     /// Maps a BCP-47 identifier from `NLLanguageRecognizer` onto a PLaMo code.
     /// Returns nil for languages the model does not support.
     public static func normalizedCode(_ identifier: String) -> String? {
         let lower = identifier.lowercased().replacingOccurrences(of: "_", with: "-")
-        let base = lower.split(separator: "-").first.map(String.init) ?? lower
+        let base: String
+        if let dash = lower.firstIndex(of: "-") {
+            base = String(lower[..<dash])
+        } else {
+            base = lower
+        }
 
-        // Legacy and alternate tags the recogniser can still emit.
-        let aliases: [String: String] = [
-            "iw": "he",
-            "in": "id",
-            "ji": "yi",
-            "fil": "tl",
-            "cmn": "zh-hans",
-            "zh-cn": "zh-hans",
-            "zh-sg": "zh-hans",
-            "zh-tw": "zh-hant",
-            "zh-hk": "zh-hant",
-            "zh-mo": "zh-hant",
-            "nb": "no",
-        ]
         if let alias = aliases[lower] { return byCode[alias] != nil ? alias : nil }
         if let alias = aliases[base] { return byCode[alias] != nil ? alias : nil }
 

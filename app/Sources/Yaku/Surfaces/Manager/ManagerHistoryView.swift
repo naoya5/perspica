@@ -8,6 +8,9 @@ struct ManagerHistoryView: View {
     @Bindable var model: ManagerModel
     @Bindable var state: ManagerState
 
+    private static let detailDateFormat: Date.FormatStyle =
+        .dateTime.year().month().day().hour().minute()
+
     var body: some View {
         // Not HSplitView: inside NavigationSplitView it ignored the floating
         // sidebar's inset, squeezed the sidebar and pushed the detail about
@@ -47,14 +50,26 @@ struct ManagerHistoryView: View {
 
     private var list: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: Design.Space.s) {
                 Image(systemName: "magnifyingglass")
+                    .font(.system(size: Design.Font.label))
                     .foregroundStyle(.secondary)
                 TextField("検索", text: $model.historySearch)
                     .textFieldStyle(.plain)
+                if !model.historySearch.isEmpty {
+                    Button {
+                        model.historySearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: Design.Font.label))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("検索をクリア")
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, Design.Space.m)
+            .padding(.vertical, Design.Space.s)
 
             Divider()
 
@@ -71,7 +86,7 @@ struct ManagerHistoryView: View {
                 List(model.history, selection: Binding(
                     get: { model.selectedHistory?.persistentModelID },
                     set: { id in
-                        model.selectedHistory = model.history.first { $0.persistentModelID == id }
+                        model.selectedHistory = model.historyItem(for: id)
                     }
                 )) { item in
                     row(item)
@@ -79,15 +94,16 @@ struct ManagerHistoryView: View {
                 }
             }
         }
-        .frame(width: 320)
+        .frame(width: 280)
     }
 
     private func row(_ item: HistoryItem) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: Design.Space.s) {
+            HStack(alignment: .center, spacing: Design.Space.s) {
                 Image(systemName: originSymbol(item.origin))
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+                    .frame(width: 14, alignment: .center)
                 // the direction of the pair, then how long ago.
                 DesignLanguageDirection(source: item.sourceLanguage, target: item.targetLanguage)
                 Spacer(minLength: Design.Space.xs)
@@ -95,16 +111,36 @@ struct ManagerHistoryView: View {
                     .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
             }
-            Text(item.source.replacingOccurrences(of: "\n", with: " "))
+            Text(Self.singleLinePreview(item.source))
                 .font(.system(size: Design.Font.body))
                 .lineLimit(1)
-            Text(item.target.replacingOccurrences(of: "\n", with: " "))
+            Text(Self.singleLinePreview(item.target))
                 .font(.system(size: Design.Font.body))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
         .padding(.vertical, 3)
+    }
+
+    /// Builds a short single-line preview without scanning or allocating a
+    /// full-text copy for long translations.
+    private static func singleLinePreview(_ text: String, limit: Int = 160) -> String {
+        var result = ""
+        result.reserveCapacity(min(text.count, limit))
+        var count = 0
+        for character in text {
+            if character.isNewline {
+                result.append(" ")
+            } else {
+                result.append(character)
+            }
+            count += 1
+            if count >= limit { break }
+        }
+        return result
     }
 
     private func originSymbol(_ origin: String) -> String {
@@ -122,19 +158,22 @@ struct ManagerHistoryView: View {
         if let item = model.selectedHistory {
             ScrollView {
                 VStack(alignment: .leading, spacing: Design.Space.l) {
-                    HStack(spacing: Design.Space.s) {
+                    HStack(alignment: .center, spacing: Design.Space.s) {
                         DesignLanguageDirection(source: item.sourceLanguage, target: item.targetLanguage)
                         Spacer(minLength: Design.Space.s)
-                        Text(item.date, format: .dateTime.year().month().day().hour().minute())
+                        Text(item.date, format: Self.detailDateFormat)
                             .font(.system(size: Design.Font.caption))
                             .foregroundStyle(.tertiary)
                             .monospacedDigit()
+                            .lineLimit(1)
                     }
                     field("原文", item.source, language: item.sourceLanguage)
                     field("訳文", item.target, language: item.targetLanguage)
-                    HStack(spacing: Design.Space.s) {
+                    HStack(alignment: .center, spacing: Design.Space.s) {
                         Button("訳文をコピー") { model.copy(item.target) }
+                            .fixedSize()
                         Button("原文をコピー") { model.copy(item.source) }
+                            .fixedSize()
                         Spacer(minLength: Design.Space.s)
                         Text(String(format: "%@ · %.2f 秒",
                                     item.frontApp.isEmpty ? "—" : item.frontApp,
@@ -142,25 +181,27 @@ struct ManagerHistoryView: View {
                             .font(.system(size: Design.Font.caption))
                             .foregroundStyle(.tertiary)
                             .monospacedDigit()
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                 }
                 .padding(Design.pagePadding)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minWidth: 320)
+            .frame(minWidth: 280)
         } else {
             ManagerPlaceholder(
                 systemImage: "clock",
                 title: "履歴を選んでください",
                 message: "左の一覧から選ぶと、ここに全文が出ます。"
             )
-            .frame(minWidth: 320)
+            .frame(minWidth: 280)
         }
     }
 
     private func field(_ title: String, _ text: String, language: String) -> some View {
         VStack(alignment: .leading, spacing: Design.Space.s) {
-            HStack(spacing: Design.Space.s) {
+            HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {
                 ManagerSectionLabel(text: title)
                 Text(LanguageCatalog.name(for: language))
                     .font(.system(size: Design.Font.caption))
@@ -169,6 +210,7 @@ struct ManagerHistoryView: View {
             Text(text)
                 .font(.system(size: title == "訳文" ? Design.Font.translation : 14))
                 .lineSpacing(title == "訳文" ? 8.5 : 4)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .designCard(padding: Design.Space.m)
@@ -185,28 +227,42 @@ private struct GlossaryDraftSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("用語集に足す")
-                .font(.system(size: 15, weight: .semibold))
-            Text("足したい部分だけを残して、原語と訳語を整えてください。")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: Design.Space.m) {
+            VStack(alignment: .leading, spacing: Design.Space.xs) {
+                Text("用語集に足す")
+                    .font(.system(size: Design.Font.sectionTitle, weight: .semibold))
+                Text("足したい部分だけを残して、原語と訳語を整えてください。")
+                    .font(.system(size: Design.Font.label))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
-            ManagerSectionLabel(text: "原語")
-            TextEditor(text: $state.glossaryDraftSource)
-                .font(.system(size: 13))
-                .frame(height: 60)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+            VStack(alignment: .leading, spacing: Design.Space.xs) {
+                ManagerSectionLabel(text: "原語")
+                TextEditor(text: $state.glossaryDraftSource)
+                    .font(.system(size: Design.Font.body))
+                    .frame(height: 64)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Design.Radius.field, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor))
+                    )
+            }
 
-            ManagerSectionLabel(text: "訳語")
-            TextEditor(text: $state.glossaryDraftTarget)
-                .font(.system(size: 13))
-                .frame(height: 60)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+            VStack(alignment: .leading, spacing: Design.Space.xs) {
+                ManagerSectionLabel(text: "訳語")
+                TextEditor(text: $state.glossaryDraftTarget)
+                    .font(.system(size: Design.Font.body))
+                    .frame(height: 64)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: Design.Radius.field, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor))
+                    )
+            }
 
-            HStack {
+            HStack(spacing: Design.Space.s) {
                 Spacer()
                 Button("やめる") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
                 Button("足す") {
                     coordinator.addGlossaryEntry(
                         source: state.glossaryDraftSource,
@@ -214,11 +270,12 @@ private struct GlossaryDraftSheet: View {
                     )
                     dismiss()
                 }
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(state.glossaryDraftSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(20)
+        .padding(Design.pagePadding)
         .frame(width: 420)
     }
 }

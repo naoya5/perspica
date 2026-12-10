@@ -56,9 +56,15 @@ enum EngineWatchdog {
     /// Writes the script next to the other runtime files and returns its path.
     static func install() -> String? {
         let url = AppPaths.watchdogScript
+        let fileManager = FileManager.default
+        if fileManager.isExecutableFile(atPath: url.path),
+           let existing = try? String(contentsOf: url, encoding: .utf8),
+           existing == script {
+            return url.path
+        }
         do {
             try script.write(to: url, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
             return url.path
         } catch {
             AppLog.write("watchdog: could not write \(url.path) (\(error))")

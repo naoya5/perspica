@@ -129,10 +129,12 @@ struct ManagerPlaceholder: View {
             }
             Text(title)
                 .font(.system(size: Design.Font.sectionTitle, weight: .semibold))
+                .multilineTextAlignment(.center)
             Text(message)
                 .font(.system(size: Design.Font.body))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(Design.Space.xxl)

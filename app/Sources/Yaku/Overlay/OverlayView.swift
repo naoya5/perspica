@@ -89,10 +89,11 @@ struct OverlayRootView: View {
 
             ForEach(model.blocks) { block in
                 if block.hasTranslation {
+                    let displayFrame = showsSource ? block.frame : (block.resolvedFrame ?? block.frame)
                     Button {
                         actions.copyBlock(block.id)
                     } label: {
-                        OverlayBlockView(block: block, showSource: showsSource)
+                        OverlayBlockView(block: block, showSource: showsSource, displayFrame: displayFrame)
                     }
                         .buttonStyle(.plain)
                         .focusable()
@@ -102,7 +103,7 @@ struct OverlayRootView: View {
                             return .handled
                         }
                         .accessibilityHint("この訳文をコピー")
-                        .offset(x: block.frame.minX - 2, y: model.windowHeight - block.frame.maxY - 1)
+                        .offset(x: displayFrame.minX - 2, y: model.windowHeight - displayFrame.maxY - 1)
                         // SwiftUI otherwise hands the blocks to VoiceOver in the
                         // order the translations arrived, which is not the order
                         // they are read in (measured: 0, 1, 4, 2, 3 for the
@@ -289,6 +290,7 @@ struct OverlayRootView: View {
 private struct OverlayBlockView: View {
     let block: OverlayBlock
     let showSource: Bool
+    let displayFrame: CGRect
 
     @State private var visible = false
 
@@ -302,7 +304,7 @@ private struct OverlayBlockView: View {
     /// needed more room grew to the right, and the backing grew with it so the
     /// original text underneath is still covered (SPEC 4.6 の 3).
     private var width: CGFloat {
-        showSource ? block.frame.width : (block.layout?.width ?? block.frame.width)
+        showSource ? block.frame.width : displayFrame.width
     }
 
     var body: some View {
@@ -312,7 +314,7 @@ private struct OverlayBlockView: View {
         // never clipped.
         let height = showSource
             ? max(block.frame.height, block.lineHeight)
-            : max(block.frame.height, block.layout?.textHeight ?? 0)
+            : (block.resolvedFrame != nil ? displayFrame.height : max(displayFrame.height, block.layout?.textHeight ?? 0))
         Text(text)
             .font(.system(size: fontSize, weight: block.isBold ? .bold : .regular))
             .foregroundStyle(block.textColor.color)

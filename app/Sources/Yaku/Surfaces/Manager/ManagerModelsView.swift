@@ -43,20 +43,23 @@ struct ManagerModelsView: View {
         // that instead of 「未取得」 (SPEC 15).
         let development = !installed && !downloading
             && ModelCatalog.models.first?.id == entry.id
-            && ModelStore.isUsingDevelopmentFile
+            && model.isUsingDevelopmentFile
 
         return VStack(alignment: .leading, spacing: Design.Space.m) {
-            HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {
+            HStack(alignment: .center, spacing: Design.Space.s) {
                 Text(entry.displayName)
                     .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
                 if selected {
                     DesignBadge(text: "使用中", systemImage: "checkmark.circle.fill", tone: .accent)
+                        .fixedSize()
                 }
                 Spacer(minLength: Design.Space.s)
                 // One badge shape for every state, so 使用中 / 未取得 /
                 // 取得中 read as the same kind of thing.
                 stateBadge(entry, installed: installed, downloading: downloading,
                            development: development)
+                    .fixedSize()
             }
 
             HStack(spacing: Design.Space.l) {
@@ -70,12 +73,13 @@ struct ManagerModelsView: View {
                 let state = model.downloader.state
                 VStack(alignment: .leading, spacing: Design.Space.xs) {
                     ProgressView(value: state.progress)
-                    HStack {
+                    HStack(alignment: .center, spacing: Design.Space.xs) {
                         Text(state.progressText)
                         if !state.speedText.isEmpty { Text("· \(state.speedText)") }
                         Spacer()
                         Button("取り消す") { model.cancelDownload() }
                             .controlSize(.small)
+                            .fixedSize()
                     }
                     .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.secondary)
@@ -85,12 +89,14 @@ struct ManagerModelsView: View {
                 Text(message)
                     .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let note = entry.memoryNote {
                 Text(note)
                     .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if development {
@@ -101,19 +107,24 @@ struct ManagerModelsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: Design.Space.s) {
+            HStack(alignment: .center, spacing: Design.Space.s) {
                 if !installed {
                     Button("取得する") { model.requestDownload(entry) }
                         .disabled(model.downloader.state.isActive)
+                        .fixedSize()
                 } else {
                     Button("使う") { model.useModel(entry) }
                         .disabled(selected)
+                        .fixedSize()
                     Button("削除", role: .destructive) { model.deleteModel(entry) }
+                        .fixedSize()
                 }
                 Spacer(minLength: Design.Space.s)
                 Text(entry.repository)
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .textSelection(.enabled)
             }
         }
@@ -128,6 +139,8 @@ struct ManagerModelsView: View {
             Text(value)
                 .font(.system(size: Design.Font.label))
                 .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
         }
     }
 
@@ -181,6 +194,8 @@ struct ManagerModelsView: View {
                  : "いま: \(AppSettings.shared.customModelPath)")
                 .font(.system(size: Design.Font.caption))
                 .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
                 .textSelection(.enabled)
             HStack(spacing: Design.Space.s) {
                 Button("ファイルを選ぶ…") { chooseFile() }
@@ -241,9 +256,11 @@ struct ManagerModelsView: View {
                 .font(.system(size: Design.Font.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: Design.Space.s) {
+            HStack(alignment: .center, spacing: Design.Space.m) {
                 Link("モデルの利用条件", destination: ModelCatalog.licenseURL)
+                    .font(.system(size: Design.Font.caption))
                 Link("ソースコード", destination: AppLinks.repository)
+                    .font(.system(size: Design.Font.caption))
                 Button("第三者の著作権・ライセンス") {
                     openLicenseDocument("THIRD_PARTY_NOTICES")
                 }
@@ -288,9 +305,10 @@ struct LicenseSheet: View {
             Text("\(entry.displayName) を取得する前に、ライセンスを確認してください。")
                 .font(.system(size: Design.Font.label))
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             ScrollView {
-                Text(licenseText ?? "ライセンスの全文を読み込めません。アプリを入れ直してください。公式ページでも全文を確認できます。")
+                Text(Self.cachedLicenseText ?? "ライセンスの全文を読み込めません。アプリを入れ直してください。公式ページでも全文を確認できます。")
                     .font(.system(size: Design.Font.caption))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -299,7 +317,7 @@ struct LicenseSheet: View {
             .padding(Design.Space.s)
             .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: Design.Radius.field, style: .continuous))
 
-            HStack {
+            HStack(alignment: .center, spacing: Design.Space.s) {
                 Link("ライセンスの全文を開く",
                      destination: ModelCatalog.licenseURL)
                     .font(.system(size: Design.Font.caption))
@@ -308,12 +326,13 @@ struct LicenseSheet: View {
                     model.licenseModel = nil
                     dismiss()
                 }
+                .keyboardShortcut(.cancelAction)
                 Button("同意して取得する") {
                     model.acceptLicense(for: entry)
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(licenseText == nil)
+                .disabled(Self.cachedLicenseText == nil)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -321,12 +340,14 @@ struct LicenseSheet: View {
         .frame(width: 560)
     }
 
-    /// Do not accept an abbreviated or missing copy of the publisher's terms.
-    private var licenseText: String? {
+    /// Cached once so opening or redrawing the sheet never re-reads the bundle
+    /// file synchronously. Do not accept an abbreviated or missing copy of the
+    /// publisher's terms.
+    private static let cachedLicenseText: String? = {
         if let url = Bundle.main.url(forResource: "PLAMO-COMMUNITY-LICENSE-en", withExtension: "txt"),
            let text = try? String(contentsOf: url, encoding: .utf8) {
             return text
         }
         return nil
-    }
+    }()
 }

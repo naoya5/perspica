@@ -22,6 +22,8 @@ public enum OCRTiling {
     public static let overlap: CGFloat = 96
 
     /// The tiles to recognise, in image pixels with the origin at the top left.
+    /// Every tile rect is integral and clamped to the image bounds so cropping
+    /// never introduces sub-pixel offsets.
     public static func tiles(width: Int, height: Int) -> [CGRect] {
         let w = CGFloat(width)
         let h = CGFloat(height)
@@ -32,7 +34,12 @@ public enum OCRTiling {
         rects.reserveCapacity(columns.count * rows.count)
         for row in rows {
             for column in columns {
-                rects.append(CGRect(x: column.start, y: row.start, width: column.length, height: row.length))
+                rects.append(CGRect(
+                    x: column.start.rounded(.down),
+                    y: row.start.rounded(.down),
+                    width: column.length.rounded(.down),
+                    height: row.length.rounded(.down)
+                ))
             }
         }
         return rects
@@ -59,8 +66,9 @@ public enum OCRTiling {
     }
 
     /// Merges the lines read from overlapping tiles. A line on a seam is
-    /// reported by both tiles; the duplicate is dropped, keeping the more
-    /// confident reading.
+    /// reported by both tiles (sometimes clipped at one tile's edge); exact
+    /// duplicates and clipped seam fragments are collapsed, keeping the fuller
+    /// or more confident reading.
     public static func merge(_ groups: [[OCRLine]]) -> [OCRLine] {
         var kept: [OCRLine] = []
         for group in groups {
@@ -69,9 +77,25 @@ public enum OCRTiling {
                     if line.confidence > kept[index].confidence {
                         kept[index] = line
                     }
-                } else {
-                    kept.append(line)
+                    continue
                 }
+                // Drop a clipped seam fragment that sits inside an already-kept
+                // fuller line.
+                if kept.contains(where: { isClippedFragment(inner: line, outer: $0) }) {
+                    continue
+                }
+                // If the new line is a fuller reading that encloses one or more
+                // previously kept seam fragments, replace them.
+                kept.removeAll { isClippedFragment(inner: $0, outer: line) }
+                // Collapse near-coincident seam readings with minor OCR
+                // differences (e.g., trailing punctuation variance).
+                if let index = kept.firstIndex(where: { isSeamNearDuplicate($0, line) }) {
+                    if prefers(line, over: kept[index]) {
+                        kept[index] = line
+                    }
+                    continue
+                }
+                kept.append(line)
             }
         }
         return kept
@@ -91,11 +115,16 @@ public enum OCRTiling {
         for line in extra {
             let covered = base.contains { contains($0, line) }
             guard !covered else { continue }
-            if let index = kept.firstIndex(where: { isDuplicate($0, line) }) {
-                if line.confidence > kept[index].confidence {
+            if let index = kept.firstIndex(where: { isDuplicate($0, line) || isSeamNearDuplicate($0, line) }) {
+                if prefers(line, over: kept[index]) {
                     kept[index] = line
                 }
+            } else if kept.contains(where: { isClippedFragment(inner: line, outer: $0) }) {
+                continue
             } else {
+                kept.removeAll { candidate in
+                    !base.contains(candidate) && isClippedFragment(inner: candidate, outer: line)
+                }
                 kept.append(line)
             }
         }
@@ -122,5 +151,61 @@ public enum OCRTiling {
         let smaller = min(first.rect.width * first.rect.height, second.rect.width * second.rect.height)
         guard smaller > 0 else { return false }
         return (intersection.width * intersection.height) / smaller >= 0.5
+    }
+
+    /// True when `inner` is spatially inside `outer` and its text is a
+    /// substring of `outer`'s text (typical when a tile edge cuts a line),
+    /// including the case where a clipped boundary character was misread.
+    private static func isClippedFragment(inner: OCRLine, outer: OCRLine) -> Bool {
+        let intersection = outer.rect.intersection(inner.rect)
+        guard !intersection.isNull else { return false }
+        let innerArea = inner.rect.width * inner.rect.height
+        guard innerArea > 0 else { return false }
+        let coverage = (intersection.width * intersection.height) / innerArea
+        guard coverage >= 0.5 else { return false }
+
+        let innerText = inner.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let outerText = outer.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !innerText.isEmpty, outerText.count > innerText.count else { return false }
+        if outerText.contains(innerText) { return true }
+
+        // If a tile seam sliced through a character at either end of `inner`,
+        // OCR may emit a corrupted edge character; match the uncorrupted core
+        // when the fragment sits almost entirely inside `outer` on the same line.
+        let taller = max(inner.rect.height, outer.rect.height)
+        guard coverage >= 0.85, taller > 0,
+              abs(inner.rect.height - outer.rect.height) <= taller * 0.35,
+              innerText.count >= 3 else {
+            return false
+        }
+        return outerText.contains(innerText.dropLast()) || outerText.contains(innerText.dropFirst())
+    }
+
+    /// True when two tile readings occupy essentially the same box (>= 80%
+    /// overlap of the smaller box and similar height), even if OCR differed by
+    /// a punctuation mark or character at a seam.
+    private static func isSeamNearDuplicate(_ first: OCRLine, _ second: OCRLine) -> Bool {
+        let intersection = first.rect.intersection(second.rect)
+        guard !intersection.isNull else { return false }
+        let areaA = first.rect.width * first.rect.height
+        let areaB = second.rect.width * second.rect.height
+        let smaller = min(areaA, areaB)
+        guard smaller > 0 else { return false }
+        let overlapRatio = (intersection.width * intersection.height) / smaller
+        guard overlapRatio >= 0.8 else { return false }
+        let taller = max(first.rect.height, second.rect.height)
+        guard taller > 0, abs(first.rect.height - second.rect.height) <= taller * 0.25 else { return false }
+        let unionArea = areaA + areaB - (intersection.width * intersection.height)
+        guard unionArea > 0 else { return false }
+        return (intersection.width * intersection.height) / unionArea >= 0.65
+    }
+
+    private static func prefers(_ candidate: OCRLine, over existing: OCRLine) -> Bool {
+        let candLen = candidate.text.trimmingCharacters(in: .whitespacesAndNewlines).count
+        let existLen = existing.text.trimmingCharacters(in: .whitespacesAndNewlines).count
+        if candLen != existLen && abs(candidate.confidence - existing.confidence) < 0.15 {
+            return candLen > existLen
+        }
+        return candidate.confidence > existing.confidence
     }
 }

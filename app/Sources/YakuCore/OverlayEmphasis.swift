@@ -60,13 +60,23 @@ public enum OverlayEmphasis {
         let y1 = min(image.height - 1, Int(rect.maxY.rounded(.up)))
         guard x1 > x0, y1 > y0 else { return 0 }
 
+        let imgWidth = image.width
+        let pixels = image.pixels
+        @inline(__always)
+        func lum(_ x: Int, _ y: Int) -> Double {
+            let offset = (y * imgWidth + x) * 4
+            return (0.2126 * Double(pixels[offset])
+                + 0.7152 * Double(pixels[offset + 1])
+                + 0.0722 * Double(pixels[offset + 2])) / 255
+        }
+
         // The background is the block's median luminance; the text is whatever
         // sits away from it, on either side (`TextInk.isInk`).
         var luminances: [Double] = []
         luminances.reserveCapacity((x1 - x0 + 1) * (y1 - y0 + 1) / 4)
         for y in stride(from: y0, through: y1, by: 2) {
             for x in stride(from: x0, through: x1, by: 2) {
-                luminances.append(image.luminance(x: x, y: y))
+                luminances.append(lum(x, y))
             }
         }
         guard !luminances.isEmpty else { return 0 }
@@ -78,7 +88,7 @@ public enum OverlayEmphasis {
         for y in y0...y1 {
             for x in x0...x1 {
                 total += 1
-                if TextInk.isInk(image.luminance(x: x, y: y), background: background) { ink += 1 }
+                if TextInk.isInk(lum(x, y), background: background) { ink += 1 }
             }
         }
         return total > 0 ? Double(ink) / Double(total) : 0

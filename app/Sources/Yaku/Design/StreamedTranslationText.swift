@@ -17,7 +17,7 @@ struct StreamedTranslationText: View {
             .textSelection(.enabled)
             .onAppear { reveal.finish(to: state.translation.count) }
             .onChange(of: state.translation) { _, text in
-                if visible { reveal.update(count: text.count) }
+                if visible && !AppearanceOverrides.reduceMotion { reveal.update(count: text.count) }
                 else { reveal.finish(to: text.count) }
             }
             .onChange(of: visible) { _, _ in

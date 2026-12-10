@@ -54,7 +54,9 @@ final class GlowLayerView: NSView {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.masksToBounds = false
-        setUpLayers()
+        layer?.opacity = 0
+        // Hidden until first activated so idle surfaces pay zero compositing cost.
+        isHidden = true
     }
 
     @available(*, unavailable)
@@ -65,8 +67,8 @@ final class GlowLayerView: NSView {
     /// Never takes a click; the shape's own views handle input.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    private func setUpLayers() {
-        guard let host = layer else { return }
+    private func setUpLayersIfNeeded() {
+        guard containers.isEmpty, let host = layer else { return }
         for ring in Self.rings {
             // The gradient rotates; the shape it is clipped to must not. The
             // mask therefore lives on a fixed container and the gradient is a
@@ -74,7 +76,7 @@ final class GlowLayerView: NSView {
             // the mask turned with it and the light swept out as a rotating
             // square instead of staying on the panel's edge.
             let container = CALayer()
-            container.opacity = 0
+            container.opacity = Float(ring.opacity)
 
             let mask = CAShapeLayer()
             mask.fillColor = nil
@@ -106,7 +108,7 @@ final class GlowLayerView: NSView {
         self.cycleSeconds = cycleSeconds
         self.reduceMotion = reduceMotion
 
-        if radiusChanged { needsLayout = true }
+        if radiusChanged && !isHidden { needsLayout = true }
 
         guard active != isGlowing else {
             if active && animationChanged { updateAnimations() }
@@ -115,17 +117,24 @@ final class GlowLayerView: NSView {
         isGlowing = active
         if active {
             // The glow only exists while there is work to show.
+            setUpLayersIfNeeded()
             isHidden = false
+            needsLayout = true
+            layoutSubtreeIfNeeded()
             updateAnimations()
-            setAlpha(1, duration: 0.15, timing: .easeIn)
+            setAlpha(1, duration: 0.15, timing: .easeIn, onComplete: nil)
         } else {
-            setAlpha(0, duration: 0.4, timing: .easeOut)
-            removeAnimations()
+            setAlpha(0, duration: 0.4, timing: .easeOut) { [weak self] in
+                guard let self, !self.isGlowing else { return }
+                self.removeAnimations()
+                self.isHidden = true
+            }
         }
     }
 
     override func layout() {
         super.layout()
+        guard !isHidden, !gradients.isEmpty else { return }
         let bounds = self.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
 
@@ -150,7 +159,7 @@ final class GlowLayerView: NSView {
             let side = (bounds.width * bounds.width + bounds.height * bounds.height).squareRoot() * 1.05
             gradient.bounds = CGRect(x: 0, y: 0, width: side, height: side)
             gradient.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            container.opacity = isGlowing ? Float(Self.rings[index].opacity) : 0
+            container.opacity = Float(Self.rings[index].opacity)
         }
         CATransaction.commit()
     }
@@ -197,8 +206,22 @@ final class GlowLayerView: NSView {
         layer?.removeAnimation(forKey: Self.pulseKey)
     }
 
-    private func setAlpha(_ alpha: Float, duration: CFTimeInterval, timing: CAMediaTimingFunctionName) {
-        guard let layer else { return }
+    private func setAlpha(
+        _ alpha: Float,
+        duration: CFTimeInterval,
+        timing: CAMediaTimingFunctionName,
+        onComplete: (@MainActor () -> Void)?
+    ) {
+        guard let layer else {
+            onComplete?()
+            return
+        }
+        CATransaction.begin()
+        if let onComplete {
+            CATransaction.setCompletionBlock {
+                MainActor.assumeIsolated { onComplete() }
+            }
+        }
         let animation = CABasicAnimation(keyPath: "opacity")
         animation.fromValue = layer.presentation()?.opacity ?? layer.opacity
         animation.toValue = alpha
@@ -206,6 +229,7 @@ final class GlowLayerView: NSView {
         animation.timingFunction = CAMediaTimingFunction(name: timing)
         layer.opacity = alpha
         layer.add(animation, forKey: "yaku.glow.fade")
+        CATransaction.commit()
     }
 
 }

@@ -119,7 +119,7 @@ final class ModelDownloader: NSObject {
     private var current: TranslationModel?
 
     nonisolated(unsafe) private var sink: FileSink?
-    nonisolated(unsafe) private var progressClock = Date()
+    nonisolated(unsafe) private var progressClock: TimeInterval = 0
     nonisolated(unsafe) private var progressBytes: Int64 = 0
 
     /// Why the response was refused, set on the delegate queue before the task
@@ -138,13 +138,21 @@ final class ModelDownloader: NSObject {
 
     override init() {
         super.init()
+    }
+
+    /// Creates the ephemeral session on demand so launching the app or opening
+    /// the manager never allocates networking machinery unless a download runs.
+    private func activeSession() -> URLSession {
+        if let session { return session }
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         queue.name = "app.perspica.model-download"
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
         configuration.timeoutIntervalForRequest = 60
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        let created = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        session = created
+        return created
     }
 
     func start(_ model: TranslationModel) {
@@ -174,7 +182,7 @@ final class ModelDownloader: NSObject {
             return
         }
         state.received = existing
-        progressClock = Date()
+        progressClock = ProcessInfo.processInfo.systemUptime
         progressBytes = existing
         refusal = nil
 
@@ -184,7 +192,7 @@ final class ModelDownloader: NSObject {
             request.setValue("bytes=\(existing)-", forHTTPHeaderField: "Range")
         }
         AppLog.write("download start \(model.fileName) from=\(existing) url=\(model.downloadURL.absoluteString)")
-        let task = (session ?? URLSession.shared).dataTask(with: request)
+        let task = activeSession().dataTask(with: request)
         self.task = task
         task.resume()
     }
@@ -296,9 +304,9 @@ extension ModelDownloader: URLSessionDataDelegate {
     ) {
         sink?.append(data)
         let written = sink?.count ?? 0
-        let now = Date()
-        guard now.timeIntervalSince(progressClock) >= 0.25 else { return }
-        let elapsed = now.timeIntervalSince(progressClock)
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - progressClock
+        guard elapsed >= 0.25 else { return }
         let speed = Double(written - progressBytes) / max(elapsed, 0.001)
         progressClock = now
         progressBytes = written

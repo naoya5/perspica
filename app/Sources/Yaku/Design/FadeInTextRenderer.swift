@@ -19,28 +19,36 @@ struct FadeInTextRenderer: TextRenderer, Animatable {
     }
 
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        guard revealed > 0 else { return }
+        let settledFloor = Int(revealed.rounded(.down))
         var index = 0
         for line in layout {
             for run in line {
+                // Early exit once we are past the currently fading glyph.
+                if index > settledFloor { return }
                 let count = run.count
                 defer { index += count }
                 guard count > 0 else { continue }
 
                 // Characters already revealed are drawn as one slice, so the
                 // font shaping of the settled text is untouched.
-                let settled = min(max(Int(revealed.rounded(.down)) - index, 0), count)
+                let settled = min(max(settledFloor - index, 0), count)
+                if settled == count {
+                    context.draw(run)
+                    continue
+                }
                 if settled > 0 {
                     context.draw(run[0..<settled])
                 }
 
                 // The single character the reveal is passing over right now.
-                guard settled < count else { continue }
                 let progress = min(max(revealed - Double(index + settled), 0), 1)
-                guard progress > 0 else { continue }
+                guard progress > 0 else { return }
                 var fading = context
                 fading.opacity = progress
                 fading.addFilter(.blur(radius: (1 - progress) * blurRadius))
                 fading.draw(run[settled..<(settled + 1)])
+                return
             }
         }
     }

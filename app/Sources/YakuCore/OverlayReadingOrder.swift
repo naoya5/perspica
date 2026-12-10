@@ -79,4 +79,38 @@ public enum OverlayReadingOrder {
                 : first.rect.minY < second.rect.minY
         }
     }
+
+    /// Returns block indices ordered for progressive translation: blocks near
+    /// `focusPoint` (or the capture's center when nil) are prioritized so the
+    /// user's gaze area appears first, while ties follow reading order.
+    public static func prioritizedIndexes(for blocks: [OCRBlock], focusPoint: CGPoint? = nil) -> [Int] {
+        guard blocks.count > 1 else { return Array(blocks.indices) }
+        let bounds = blocks.reduce(CGRect.null) { $0.union($1.rect) }
+        let focus = focusPoint ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        let diagonal = max(1, hypot(bounds.width, bounds.height))
+
+        return blocks.indices.sorted { lhs, rhs in
+            let scoreL = priorityScore(block: blocks[lhs], index: lhs, count: blocks.count, focus: focus, diagonal: diagonal)
+            let scoreR = priorityScore(block: blocks[rhs], index: rhs, count: blocks.count, focus: focus, diagonal: diagonal)
+            if abs(scoreL - scoreR) > 1e-6 {
+                return scoreL < scoreR
+            }
+            return lhs < rhs
+        }
+    }
+
+    private static func priorityScore(
+        block: OCRBlock,
+        index: Int,
+        count: Int,
+        focus: CGPoint,
+        diagonal: CGFloat
+    ) -> CGFloat {
+        let dx = block.rect.midX - focus.x
+        let dy = block.rect.midY - focus.y
+        let distance = hypot(dx, dy) / diagonal
+        let order = CGFloat(index) / CGFloat(max(1, count - 1))
+        // Blend gaze/center proximity (70%) with natural reading order (30%).
+        return 0.7 * distance + 0.3 * order
+    }
 }

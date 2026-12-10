@@ -54,9 +54,12 @@ final class GlowPresenter {
             cycle = 2.4
         }
 
-        view.frame = rect
+        let shouldGlow = active && open
+        if (shouldGlow || view.isGlowing), view.frame != rect {
+            view.frame = rect
+        }
         view.configure(
-            active: active && open,
+            active: shouldGlow,
             cornerRadius: cornerRadius,
             cycleSeconds: cycle,
             reduceMotion: AppearanceOverrides.reduceMotion

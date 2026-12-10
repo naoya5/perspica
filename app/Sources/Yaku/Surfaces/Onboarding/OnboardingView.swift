@@ -46,15 +46,20 @@ struct OnboardingView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
-            ForEach(0..<4, id: \.self) { index in
-                Circle()
-                    .fill(index == page ? Color.accentColor : Color.secondary.opacity(0.3))
-                    .frame(width: 7, height: 7)
+        HStack(spacing: Design.Space.m) {
+            HStack(spacing: Design.Space.s) {
+                ForEach(0..<4, id: \.self) { index in
+                    Circle()
+                        .fill(index == page ? Color.accentColor : Color.secondary.opacity(0.3))
+                        .frame(width: 7, height: 7)
+                }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("ステップ \(page + 1) / 4")
             Spacer()
             if page > 0 {
                 Button("戻る") { withAnimation(.snappy(duration: 0.25)) { page -= 1 } }
+                    .fixedSize()
             }
             Button(page == 3 ? "使い始める" : "続ける") {
                 if page == 3 {
@@ -67,9 +72,10 @@ struct OnboardingView: View {
             }
             .buttonStyle(.glassProminent)
             .keyboardShortcut(.defaultAction)
+            .frame(minWidth: 84)
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 14)
+        .padding(.horizontal, Design.Space.xxl)
+        .frame(height: 56)
     }
 
     // MARK: 1. ようこそ
@@ -97,61 +103,68 @@ struct OnboardingView: View {
             title: "翻訳モデルを用意する",
             message: "0.8B をおすすめします（0.57 GB）。あとから 2B / 8B に変えられます。"
         ) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: Design.Space.m) {
                 if let entry = ModelCatalog.models.first {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.displayName)
-                                .font(.system(size: 13, weight: .semibold))
-                            Text("\(entry.sizeInGigabytes) · 必要なメモリ \(entry.memoryHint) · \(entry.speedHint)")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if model.isInstalled(entry) {
-                            Label("取得済み", systemImage: "checkmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.green)
-                        } else if model.downloader.state.modelID == entry.id,
-                                  model.downloader.state.isActive {
-                            Button("取り消す") { model.cancelDownload() }
-                        } else {
-                            Button("取得する") { model.requestDownload(entry) }
-                                .buttonStyle(.glassProminent)
-                        }
-                    }
-
-                    if model.downloader.state.modelID == entry.id,
-                       model.downloader.state.isActive {
-                        ProgressView(value: model.downloader.state.progress)
-                        HStack {
-                            Text(model.downloader.state.progressText)
-                            if !model.downloader.state.speedText.isEmpty {
-                                Text("· \(model.downloader.state.speedText)")
+                    VStack(alignment: .leading, spacing: Design.Space.s) {
+                        HStack(alignment: .center, spacing: Design.Space.m) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.displayName)
+                                    .font(.system(size: Design.Font.body, weight: .semibold))
+                                Text("\(entry.sizeInGigabytes) · 必要なメモリ \(entry.memoryHint) · \(entry.speedHint)")
+                                    .font(.system(size: Design.Font.caption))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Spacer(minLength: Design.Space.s)
+                            if model.isInstalled(entry) {
+                                DesignBadge(text: "取得済み", systemImage: "checkmark.circle.fill", tone: .success)
+                                    .fixedSize()
+                            } else if model.downloader.state.modelID == entry.id,
+                                      model.downloader.state.isActive {
+                                Button("取り消す") { model.cancelDownload() }
+                                    .fixedSize()
+                            } else {
+                                Button("取得する") { model.requestDownload(entry) }
+                                    .buttonStyle(.glassProminent)
+                                    .fixedSize()
                             }
                         }
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+
+                        if model.downloader.state.modelID == entry.id,
+                           model.downloader.state.isActive {
+                            ProgressView(value: model.downloader.state.progress)
+                            HStack(spacing: Design.Space.xs) {
+                                Text(model.downloader.state.progressText)
+                                if !model.downloader.state.speedText.isEmpty {
+                                    Text("· \(model.downloader.state.speedText)")
+                                }
+                            }
+                            .font(.system(size: Design.Font.caption))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        }
                     }
+                    .designCard(padding: Design.Space.m)
                 }
 
-                HStack(spacing: 10) {
+                HStack(alignment: .center, spacing: Design.Space.s) {
                     Button("既存のファイルを使う…") { chooseExistingFile() }
+                        .fixedSize()
                     Text(AppSettings.shared.customModelPath.isEmpty
                          ? "手元の GGUF を選べます（開発用）。"
                          : AppSettings.shared.customModelPath)
-                        .font(.system(size: 11))
+                        .font(.system(size: Design.Font.caption))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.middle)
                 }
 
                 Text("取得前にPLaMo Community Licenseの全文を表示します。同意はモデルとライセンスの改訂日ごとに保存します。")
-                    .font(.system(size: 11))
+                    .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("Built with PLaMo")
-                    .font(.system(size: 11))
+                    .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.secondary)
             }
         }
@@ -179,20 +192,26 @@ struct OnboardingView: View {
             title: "アクセシビリティの許可",
             message: "⌃⌥J で選んだ文を読むために必要です。あとからでもかまいません。"
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Image(systemName: accessibilityGranted
-                          ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(accessibilityGranted ? .green : .secondary)
+            VStack(alignment: .leading, spacing: Design.Space.m) {
+                HStack(alignment: .center, spacing: Design.Space.m) {
+                    DesignBadge(
+                        text: accessibilityGranted ? "許可済み" : "未許可",
+                        systemImage: accessibilityGranted ? "checkmark.circle.fill" : "circle",
+                        tone: accessibilityGranted ? .success : .neutral
+                    )
+                    .fixedSize()
                     Text(accessibilityGranted ? "許可されています" : "まだ許可されていません")
-                        .font(.system(size: 13))
-                    Spacer()
+                        .font(.system(size: Design.Font.body))
+                    Spacer(minLength: Design.Space.s)
                     Button("システム設定を開く") { AccessibilityPermission.openSettings() }
                         .disabled(accessibilityGranted)
+                        .fixedSize()
                 }
+                .designCard(padding: Design.Space.m)
                 Text("「システム設定 > プライバシーとセキュリティ > アクセシビリティ」で Perspica を入れます。画面収録の許可は、初めて ⌃⌥O を押したときに聞きます。")
-                    .font(.system(size: 11))
+                    .font(.system(size: Design.Font.caption))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -206,9 +225,9 @@ struct OnboardingView: View {
             title: "メニューバーから使う",
             message: "画面の右上のアイコンが Perspica です。クリックでパネルが開きます。"
         ) {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: Design.Space.l) {
                 menuBarIllustration
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: Design.Space.s) {
                     shortcutLine("⌃⌥J", "選んだ文を訳す")
                     shortcutLine("⌃⌥K", "パネルを開く / 閉じる")
                     shortcutLine("⌃⌥O", "画面を翻訳")
@@ -218,8 +237,7 @@ struct OnboardingView: View {
     }
 
     private var menuBarIllustration: some View {
-        HStack(spacing: 6) {
-            Spacer()
+        HStack(alignment: .center, spacing: Design.Space.s) {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(.quaternary)
                 .frame(width: 220, height: 26)
@@ -240,21 +258,22 @@ struct OnboardingView: View {
                     .padding(.trailing, 4)
                 }
             Text("← ここ")
-                .font(.system(size: 11))
+                .font(.system(size: Design.Font.caption))
                 .foregroundStyle(.secondary)
         }
     }
 
     private func shortcutLine(_ keys: String, _ text: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .center, spacing: Design.Space.m) {
             Text(keys)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: Design.Font.label, weight: .medium))
                 .monospacedDigit()
-                .padding(.horizontal, 8)
+                .frame(minWidth: 56, alignment: .center)
+                .padding(.horizontal, Design.Space.s)
                 .padding(.vertical, 3)
-                .background(.quaternary, in: .rect(cornerRadius: 5))
+                .background(.quaternary, in: .rect(cornerRadius: 5, style: .continuous))
             Text(text)
-                .font(.system(size: 13))
+                .font(.system(size: Design.Font.body))
         }
     }
 
@@ -267,9 +286,9 @@ struct OnboardingView: View {
         message: String,
         @ViewBuilder content: @escaping () -> Content
     ) -> some View {
-        // SPEC 15: the pages were top-aligned, so a short page left a big
-        // empty band under it. Centre the content in the page instead, and
-        // still let a taller page scroll.
+        // SPEC 15: centre the content in a fixed-width stage so switching steps
+        // keeps a steady horizontal and vertical anchor while tall content still
+        // scrolls cleanly.
         GeometryReader { proxy in
             ScrollView {
                 HStack(alignment: .center, spacing: 28) {
@@ -279,24 +298,27 @@ struct OnboardingView: View {
                             .frame(width: 190, height: 190)
                     }
                     VStack(alignment: .leading, spacing: 18) {
-                        HStack(spacing: 12) {
+                        HStack(alignment: .top, spacing: Design.Space.m) {
                             if mascot == nil {
                                 Image(systemName: systemImage)
                                     .font(.system(size: 26, weight: .light))
                                     .foregroundStyle(Color.accentColor)
+                                    .frame(width: 34, height: 34, alignment: .center)
                             }
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: Design.Space.xs) {
                                 Text(title)
                                     .font(.system(size: 19, weight: .semibold))
                                 Text(message)
-                                    .font(.system(size: 13))
+                                    .font(.system(size: Design.Font.body))
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
                         content()
                     }
+                    .frame(maxWidth: mascot == nil ? 520 : 420, alignment: .leading)
                 }
+                .frame(maxWidth: 640, alignment: .center)
                 .padding(28)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
             }

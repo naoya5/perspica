@@ -1,5 +1,6 @@
 import Foundation
 import NaturalLanguage
+import os
 
 /// Source-language detection and the default target language (SPEC 5.1).
 public enum LanguageDetector {
@@ -20,11 +21,22 @@ public enum LanguageDetector {
     /// Confidence under which a short text keeps the previous language.
     public static let lowConfidence = 0.5
 
-    public static func detect(_ text: String) -> Detection {
+    /// Reusable `NLLanguageRecognizer` guarded by an unfair lock so repeated
+    /// detections avoid re-allocating CoreNLP recogniser state.
+    private final class RecognizerBox: @unchecked Sendable {
         let recognizer = NLLanguageRecognizer()
-        recognizer.processString(text)
-        let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
-        let best = hypotheses.max { $0.value < $1.value }
+    }
+
+    private static let sharedRecognizer = OSAllocatedUnfairLock(initialState: RecognizerBox())
+
+    public static func detect(_ text: String) -> Detection {
+        let best: (key: NLLanguage, value: Double)? = sharedRecognizer.withLock { box in
+            let recognizer = box.recognizer
+            recognizer.reset()
+            recognizer.processString(text)
+            let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
+            return hypotheses.max { $0.value < $1.value }
+        }
         guard let best else { return Detection(code: nil, confidence: 0) }
         return Detection(
             code: LanguageCatalog.normalizedCode(best.key.rawValue),
@@ -97,6 +109,7 @@ public enum LanguageDetector {
             return hasLatin ? .latin : .none
         }
     }
+
     /// Japanese goes to English, everything else goes to Japanese.
     public static func defaultTarget(forSource source: String?) -> String {
         source == "ja" ? "en" : "ja"

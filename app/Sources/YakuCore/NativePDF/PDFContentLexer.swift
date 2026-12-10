@@ -106,16 +106,16 @@ public struct PDFContentLexer: Sendable {
                 // stream. Ignore them so a stray pair cannot hide the next token.
                 offset += 1
             default:
-                guard let word = readWord() else {
+                guard let range = readWordRange() else {
                     offset += 1
                     continue
                 }
-                return PDFContentToken(kind: classify(word), start: start, end: offset)
+                return PDFContentToken(kind: classify(range), start: start, end: offset)
             }
         }
     }
 
-    private mutating func readWord() -> [UInt8]? {
+    private mutating func readWordRange() -> Range<Int>? {
         let start = offset
         while offset < bytes.count,
               !Self.isWhitespace(bytes[offset]),
@@ -123,25 +123,54 @@ public struct PDFContentLexer: Sendable {
             offset += 1
         }
         guard offset > start else { return nil }
-        return Array(bytes[start..<offset])
+        return start..<offset
     }
 
-    private func classify(_ word: [UInt8]) -> PDFContentToken.Kind {
-        if let number = Self.number(from: word) {
-            return .number(number)
+    private func classify(_ range: Range<Int>) -> PDFContentToken.Kind {
+        let first = bytes[range.lowerBound]
+        if (first >= 0x30 && first <= 0x39) || first == 0x2D || first == 0x2B || first == 0x2E {
+            if let number = Self.number(in: bytes, range: range) {
+                return .number(number)
+            }
         }
-        switch String(decoding: word, as: UTF8.self) {
-        case "true": return .boolean(true)
-        case "false": return .boolean(false)
-        case "null": return .null
-        default: return .op(String(decoding: word, as: UTF8.self))
+        let count = range.count
+        if count == 4 {
+            let i = range.lowerBound
+            if bytes[i] == 0x74 && bytes[i + 1] == 0x72 && bytes[i + 2] == 0x75 && bytes[i + 3] == 0x65 {
+                return .boolean(true) // true
+            }
+            if bytes[i] == 0x6E && bytes[i + 1] == 0x75 && bytes[i + 2] == 0x6C && bytes[i + 3] == 0x6C {
+                return .null // null
+            }
+        } else if count == 5 {
+            let i = range.lowerBound
+            if bytes[i] == 0x66 && bytes[i + 1] == 0x61 && bytes[i + 2] == 0x6C
+                && bytes[i + 3] == 0x73 && bytes[i + 4] == 0x65 {
+                return .boolean(false) // false
+            }
         }
+        return .op(String(decoding: bytes[range], as: UTF8.self))
     }
 
     // MARK: - Names
 
     private mutating func readName() -> String {
-        var out: [UInt8] = []
+        let start = offset
+        var hasEscape = false
+        while offset < bytes.count {
+            let byte = bytes[offset]
+            if byte == 0x23 { // #
+                hasEscape = true
+                break
+            } else if Self.isWhitespace(byte) || Self.isDelimiter(byte) {
+                return String(decoding: bytes[start..<offset], as: UTF8.self)
+            }
+            offset += 1
+        }
+        if !hasEscape {
+            return String(decoding: bytes[start..<offset], as: UTF8.self)
+        }
+        var out: [UInt8] = Array(bytes[start..<offset])
         while offset < bytes.count {
             let byte = bytes[offset]
             if byte == 0x23, let high = peek(1).flatMap(Self.hexValue),
@@ -164,10 +193,12 @@ public struct PDFContentLexer: Sendable {
         offset += 1 // (
         var out: [UInt8] = []
         var depth = 1
+        var spanStart = offset
         while offset < bytes.count {
             let byte = bytes[offset]
-            offset += 1
             if byte == 0x5C { // backslash
+                if offset > spanStart { out.append(contentsOf: bytes[spanStart..<offset]) }
+                offset += 1
                 guard offset < bytes.count else { return out }
                 let escaped = bytes[offset]
                 offset += 1
@@ -196,17 +227,23 @@ public struct PDFContentLexer: Sendable {
                     // An unknown escape stands for the character itself.
                     out.append(escaped)
                 }
+                spanStart = offset
             } else if byte == 0x28 { // (
                 depth += 1
-                out.append(byte)
+                offset += 1
             } else if byte == 0x29 { // )
                 depth -= 1
-                if depth == 0 { return out }
-                out.append(byte)
+                if depth == 0 {
+                    if offset > spanStart { out.append(contentsOf: bytes[spanStart..<offset]) }
+                    offset += 1
+                    return out
+                }
+                offset += 1
             } else {
-                out.append(byte)
+                offset += 1
             }
         }
+        if offset > spanStart { out.append(contentsOf: bytes[spanStart..<offset]) }
         return out
     }
 
@@ -335,28 +372,62 @@ public struct PDFContentLexer: Sendable {
         }
     }
 
-    /// Parses a PDF number: an optional sign, digits and at most one decimal
-    /// point. Exponents are not part of the PDF grammar.
-    private static func number(from word: [UInt8]) -> Double? {
-        guard !word.isEmpty else { return nil }
-        var index = 0
-        if word[0] == 0x2B || word[0] == 0x2D { index = 1 }
+    /// Parses a PDF number directly from bytes: an optional sign, digits and at
+    /// most one decimal point. Exponents are not part of the PDF grammar.
+    private static func number(in bytes: [UInt8], range: Range<Int>) -> Double? {
+        guard !range.isEmpty else { return nil }
+        var index = range.lowerBound
+        let end = range.upperBound
+        var negative = false
+        if bytes[index] == 0x2D { // -
+            negative = true
+            index += 1
+        } else if bytes[index] == 0x2B { // +
+            index += 1
+        }
         var digits = 0
-        var points = 0
-        while index < word.count {
-            let byte = word[index]
-            if byte == 0x2E {
-                points += 1
-                if points > 1 { return nil }
-            } else if (0x30...0x39).contains(byte) {
+        var seenDot = false
+        var mantissa: UInt64 = 0
+        var fracDigits = 0
+        var overflow = false
+        while index < end {
+            let byte = bytes[index]
+            if byte == 0x2E { // .
+                if seenDot { return nil }
+                seenDot = true
+            } else if byte >= 0x30 && byte <= 0x39 {
                 digits += 1
+                if !overflow {
+                    if digits <= 18 {
+                        mantissa = mantissa * 10 + UInt64(byte - 0x30)
+                        if seenDot { fracDigits += 1 }
+                    } else {
+                        overflow = true
+                    }
+                }
             } else {
                 return nil
             }
             index += 1
         }
         guard digits > 0 else { return nil }
-        return Double(String(decoding: word, as: UTF8.self))
+        if overflow {
+            return Double(String(decoding: bytes[range], as: UTF8.self))
+        }
+        var value = Double(mantissa)
+        if fracDigits > 0 {
+            value /= Self.pow10(fracDigits)
+        }
+        return negative ? -value : value
+    }
+
+    private static let powersOf10: [Double] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18,
+    ]
+
+    private static func pow10(_ n: Int) -> Double {
+        n < powersOf10.count ? powersOf10[n] : Foundation.pow(10.0, Double(n))
     }
 
     private func peek(_ distance: Int) -> UInt8? {

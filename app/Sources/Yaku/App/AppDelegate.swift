@@ -24,7 +24,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var notch: NotchController?
     private var hotKey: HotKeyManager?
     private var monitors: [Any] = []
+    private var activeSurfaceMonitor: Any?
     private var workspaceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var shortcutObserver: NSObjectProtocol?
     /// The job the island is currently showing, so the start transition is
     /// noticed once.
@@ -120,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         _ = store
         store.seedGlossaryIfNeeded()
         store.pruneHistory(olderThanDays: settings.historyRetentionDays)
-        URLCacheLeftovers.remove()
+        Task.detached(priority: .utility) { URLCacheLeftovers.remove() }
         AppLog.write("store ready inMemory=\(store.isInMemory) history=\(store.historyCount) "
             + "cache=\(store.cacheCount) glossary=\(store.glossaryCount) "
             + "dataDir=\(AppPaths.isUsingDataDirectory)")
@@ -199,6 +201,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         AppLog.write("terminate; stopping engine")
+        if let monitor = activeSurfaceMonitor {
+            NSEvent.removeMonitor(monitor)
+            activeSurfaceMonitor = nil
+        }
+        if let observer = screenObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenObserver = nil
+        }
         pdfQueue.stopSynchronously()
         engine.stopSynchronously()
     }
@@ -375,6 +385,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.openPanel(reason: "hud-open-in-panel")
         }
+        hud.onVisibilityChanged = { [weak self] _ in
+            self?.updateActiveSurfaceMonitor()
+        }
     }
 
     private func togglePanel(reason: String, startedAt: CFAbsoluteTime) {
@@ -391,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         positionPanel()
         model.isOpen = true
+        updateActiveSurfaceMonitor()
         if model.autoFocusEnabled { model.focusRequest += 1 }
         panel.ignoresMouseEvents = false
         panel.makeKeyAndOrderFront(nil)
@@ -415,18 +429,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.isPanelDropHovered = false
         panel?.ignoresMouseEvents = true
         panel?.resignKey()
+        updateActiveSurfaceMonitor()
         AppLog.write("panel close (\(reason))")
     }
 
     private func positionPanel() {
-        guard let panel else { return }
-        let screen = screenForPanel()
+        guard let panel, let screen = screenForPanel() else { return }
         let size = PanelLayout.windowSize
         let shapeTop = menuBarBottom(for: screen) - PanelLayout.gapBelowMenuBar
+        let visible = screen.visibleFrame
 
-        let anchorX = statusItemFrame?.midX ?? screen.frame.midX
-        let minX = screen.frame.minX + PanelLayout.screenEdgeInset - PanelLayout.shadowMargin
-        let maxX = screen.frame.maxX - PanelLayout.screenEdgeInset
+        let anchorX = statusItemFrame?.midX ?? visible.midX
+        let minX = visible.minX + PanelLayout.screenEdgeInset - PanelLayout.shadowMargin
+        let maxX = visible.maxX - PanelLayout.screenEdgeInset
             - PanelLayout.width - PanelLayout.shadowMargin
         let x = min(max(anchorX - size.width / 2, minX), max(maxX, minX))
 
@@ -443,23 +458,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return frame
     }
 
-    private func screenForPanel() -> NSScreen {
+    private func screenForPanel() -> NSScreen? {
+        let screens = NSScreen.screens
         if let frame = statusItemFrame,
-           let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) }) {
-            return screen
+           let index = OverlayGeometry.selectDisplayIndex(forAppKitRect: frame, screens: screens.map(\.frame)) {
+            return screens[index]
         }
-        return NSScreen.main ?? NSScreen.screens[0]
+        return NSScreen.main ?? screens.first
     }
 
     /// The bottom of the menu bar, which is where the panel hangs from.
     ///
-    /// This is deliberately `visibleFrame.maxY` rather than the status item's
-    /// window frame: on the primary display that frame reported a y above the
-    /// screen's top edge, which put the panel off-screen. `visibleFrame`
-    /// already excludes the menu bar, so its top edge is exactly the menu bar's
-    /// bottom.
+    /// Uses `visibleFrame.maxY` as the baseline, accounts for physical notch
+    /// height (`safeAreaInsets.top`), and also respects the revealed status
+    /// item's bottom edge when menu bar auto-hide is enabled (guarded to the
+    /// top band of `screen` so bogus launch-time frames never push the panel
+    /// off-screen).
     private func menuBarBottom(for screen: NSScreen) -> CGFloat {
-        screen.visibleFrame.maxY
+        var bottom = screen.visibleFrame.maxY
+        if screen.safeAreaInsets.top > 0 {
+            bottom = min(bottom, screen.frame.maxY - screen.safeAreaInsets.top)
+        }
+        if let item = statusItemFrame,
+           item.minY >= screen.frame.maxY - 64,
+           item.minY <= screen.frame.maxY,
+           item.maxY <= screen.frame.maxY + 2 {
+            bottom = min(bottom, item.minY)
+        }
+        return bottom
     }
 
     // MARK: hotkeys
@@ -536,12 +562,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if event.type == .scrollWheel {
-                        if !(event.window is HUDWindow) { self.hud.hide(reason: "selection scrolled") }
+                        if self.hud.isVisible, !self.demo.pin, !(event.window is HUDWindow) {
+                            self.hud.hide(reason: "selection scrolled")
+                        }
                     } else {
                         if event.window !== self.panel, self.model.isOpen, !self.model.isPinned {
                             self.closePanel(reason: "own-window outside click")
                         }
-                        if !(event.window is HUDWindow), !self.demo.pin {
+                        if self.hud.isVisible, !(event.window is HUDWindow), !self.demo.pin {
                             self.hud.hide(reason: "own-window outside click")
                         }
                     }
@@ -549,15 +577,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return event
             }
         ) { monitors.append(local) }
-        // Clicks inside the panel or HUD are delivered to our own app, so
-        // anything the global monitor sees is outside them.
-        if let global = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel, .flagsChanged],
+
+        // Only file drags over the menu bar icon need an always-on global
+        // monitor; clicks, scrolls, and modifier keys are monitored only while
+        // the panel or HUD is visible so the idle app incurs zero wakeups.
+        if let globalDrag = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
             handler: { [weak self] event in
                 MainActor.assumeIsolated { self?.handleGlobalEvent(event) }
             }
         ) {
-            monitors.append(global)
+            monitors.append(globalDrag)
         }
 
         if let keys = NSEvent.addLocalMonitorForEvents(
@@ -576,7 +606,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             matching: .flagsChanged,
             handler: { [weak self] event in
                 MainActor.assumeIsolated {
-                    self?.coordinator.optionDown = event.modifierFlags.contains(.option)
+                    guard let self else { return }
+                    let optionDown = event.modifierFlags.contains(.option)
+                    if self.coordinator.optionDown != optionDown {
+                        self.coordinator.optionDown = optionDown
+                    }
                 }
                 return event
             }
@@ -598,6 +632,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.hud.hide(reason: "front app changed")
             }
         }
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.model.isOpen {
+                    self.positionPanel()
+                }
+                if self.hud.isVisible, !self.demo.pin {
+                    self.hud.hide(reason: "screen-changed")
+                }
+            }
+        }
+    }
+
+    /// Attaches the outside-click/scroll/modifier global monitor only while
+    /// either the panel or HUD is visible, keeping idle CPU at 0.00%.
+    private func updateActiveSurfaceMonitor() {
+        let needed = model.isOpen || hud.isVisible
+        if needed {
+            guard activeSurfaceMonitor == nil else { return }
+            activeSurfaceMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .scrollWheel, .flagsChanged],
+                handler: { [weak self] event in
+                    MainActor.assumeIsolated { self?.handleGlobalEvent(event) }
+                }
+            )
+        } else {
+            if let monitor = activeSurfaceMonitor {
+                NSEvent.removeMonitor(monitor)
+                activeSurfaceMonitor = nil
+            }
+            if coordinator.optionDown {
+                coordinator.optionDown = false
+            }
+        }
     }
 
     private func handleOutsideClick() {
@@ -611,9 +684,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleGlobalEvent(_ event: NSEvent) {
         switch event.type {
         case .scrollWheel:
-            if !demo.pin { hud.hide(reason: "selection scrolled") }
+            if hud.isVisible, !demo.pin { hud.hide(reason: "selection scrolled") }
         case .flagsChanged:
-            coordinator.optionDown = event.modifierFlags.contains(.option)
+            let optionDown = event.modifierFlags.contains(.option)
+            if coordinator.optionDown != optionDown {
+                coordinator.optionDown = optionDown
+            }
         case .leftMouseDown, .rightMouseDown:
             handleOutsideClick()
         case .leftMouseDragged:

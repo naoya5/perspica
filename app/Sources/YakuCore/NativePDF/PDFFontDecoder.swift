@@ -82,21 +82,44 @@ public struct PDFFontDecoder: PDFCharDecoding {
     public let style: PDFFontStyle
 
     private let cmap: PDFToUnicodeCMap?
-    /// Glyph names of the base encoding, indexed by code. Empty for Type 0 fonts.
-    private let encodingNames: [String]
+    /// Pre-resolved Unicode text for 1-byte codes (0..<256) on simple fonts.
+    /// Empty for Type 0 fonts.
+    private let simpleUnicode: [String]
     private let standard14: Standard14?
 
     public init(_ description: PDFFontDescription) {
         self.description = description
         fontName = PDFFontDecoder.strippingSubsetPrefix(description.baseFont)
         style = PDFFontDecoder.style(forBaseFont: description.baseFont, flags: description.descriptorFlags)
-        cmap = description.toUnicode.map { PDFToUnicodeCMap($0) }
-        encodingNames = PDFFontDecoder.encodingNames(for: description)
-        standard14 = description.kind == .type0 ? nil : PDFFontDecoder.standard14Font(named: fontName)
+        let parsedCMap = description.toUnicode.map { PDFToUnicodeCMap($0) }
+        cmap = parsedCMap
+        if description.kind == .type0 {
+            simpleUnicode = []
+            standard14 = nil
+        } else {
+            let names = PDFFontDecoder.encodingNames(for: description)
+            var resolved = [String](repeating: "", count: 256)
+            for code in 0..<256 {
+                if let text = parsedCMap?.unicode(for: code) {
+                    resolved[code] = text
+                } else {
+                    let baseName = code < names.count ? names[code] : ""
+                    if let diff = description.differences[code],
+                       let text = PDFGlyphNames.unicode(for: diff) {
+                        resolved[code] = text
+                    } else if let text = PDFGlyphNames.unicode(for: baseName) {
+                        resolved[code] = text
+                    }
+                }
+            }
+            simpleUnicode = resolved
+            standard14 = PDFFontDecoder.standard14Font(named: fontName)
+        }
     }
 
     public func decode(_ bytes: [UInt8]) -> [PDFDecodedChar] {
         var characters: [PDFDecodedChar] = []
+        characters.reserveCapacity(description.kind == .type0 ? bytes.count / 2 : bytes.count)
         var index = 0
         while index < bytes.count {
             let length = min(codeLength(in: bytes, at: index), bytes.count - index)
@@ -115,12 +138,17 @@ public struct PDFFontDecoder: PDFCharDecoding {
 
     /// The BaseFont without a six uppercase letter subset prefix and its "+".
     public static func strippingSubsetPrefix(_ name: String) -> String {
-        let characters = Array(name)
-        guard characters.count > 7, characters[6] == "+",
-              characters[0..<6].allSatisfy({ $0.isASCII && $0.isUppercase && $0.isLetter }) else {
-            return name
+        let utf8 = name.utf8
+        guard utf8.count > 7 else { return name }
+        var index = utf8.startIndex
+        for _ in 0..<6 {
+            let byte = utf8[index]
+            guard byte >= 0x41 && byte <= 0x5A else { return name }
+            index = utf8.index(after: index)
         }
-        return String(characters[7...])
+        guard utf8[index] == 0x2B else { return name } // '+'
+        let afterPlus = utf8.index(after: index)
+        return String(name[afterPlus...])
     }
 
     // MARK: - Code splitting
@@ -136,14 +164,10 @@ public struct PDFFontDecoder: PDFCharDecoding {
     // MARK: - Unicode
 
     private func unicode(for code: Int) -> String {
-        if let cmap, let text = cmap.unicode(for: code) { return text }
-        guard description.kind != .type0 else { return "" }
-        let baseName = code >= 0 && code < encodingNames.count ? encodingNames[code] : ""
-        if let text = PDFGlyphNames.unicode(for: description.differences[code] ?? baseName) { return text }
-        // A Differences name we do not know still leaves the base encoding.
-        if description.differences[code] != nil, let text = PDFGlyphNames.unicode(for: baseName) {
-            return text
+        if !simpleUnicode.isEmpty, code >= 0, code < simpleUnicode.count {
+            return simpleUnicode[code]
         }
+        if let cmap, let text = cmap.unicode(for: code) { return text }
         return ""
     }
 

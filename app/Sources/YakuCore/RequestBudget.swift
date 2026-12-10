@@ -120,9 +120,8 @@ public enum RequestBudget {
                 let target = max(1, Int((Double(overflow) / max(rate, 0.05)).rounded(.up)))
                 var removed = 0
                 var trimmedAny = false
-                while removed < target, let trimmed = trimOnce(parts) {
-                    removed += parts.prompt.utf8.count - trimmed.prompt.utf8.count
-                    parts = trimmed
+                while removed < target, let delta = trimInPlace(&parts) {
+                    removed += delta
                     trimmedAny = true
                 }
                 guard trimmedAny else { break }
@@ -144,18 +143,49 @@ public enum RequestBudget {
     /// One step of trimming, or nil when only the source is left.
     static func trimOnce(_ parts: PromptParts) -> PromptParts? {
         var next = parts
-        if !next.history.isEmpty {
-            next.history.removeFirst()
-            return next
+        guard trimInPlace(&next) != nil else { return nil }
+        return next
+    }
+
+    /// Mutates `parts` in place and returns the exact UTF-8 byte reduction
+    /// without rebuilding the full prompt string on every step.
+    private static func trimInPlace(_ parts: inout PromptParts) -> Int? {
+        if !parts.history.isEmpty {
+            let pair = parts.history.removeFirst()
+            // "<|plamo:tag|>input" (18) + optional "<|plamo:key|>lang<|plamo:val|>" (29) + lang + "<|plamo:msg|>" (13) + source
+            let inputLangBytes: Int
+            if let lang = parts.sourceLanguage, !lang.isEmpty {
+                inputLangBytes = 29 + lang.utf8.count
+            } else {
+                inputLangBytes = 0
+            }
+            let inputBytes = 18 + inputLangBytes + 13 + PFML3.sanitize(pair.source).utf8.count
+            // "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>" (48) + targetLang + "<|plamo:msg|>" (13) + target
+            let outputBytes = 48 + parts.targetLanguage.utf8.count + 13 + PFML3.sanitize(pair.target).utf8.count
+            return inputBytes + outputBytes
         }
-        if !next.glossary.isEmpty {
-            next.glossary.removeLast()
-            return next
+        if !parts.glossary.isEmpty {
+            let pair = parts.glossary.removeLast()
+            // "<|plamo:index|>" (15) + source + "<|plamo:item|>" (14) + target
+            var delta = 15 + PFML3.sanitize(pair.source).utf8.count + 14 + PFML3.sanitize(pair.target).utf8.count
+            if parts.glossary.isEmpty {
+                // "<|plamo:tag|>glossary" (21) is also omitted when glossary becomes empty.
+                delta += 21
+            }
+            return delta
         }
-        if let context = next.context, !context.isEmpty {
+        if let context = parts.context, !context.isEmpty {
+            let oldBytes = PFML3.sanitize(context).utf8.count
             let keep = context.count / 2
-            next.context = keep < 16 ? nil : String(context.prefix(keep))
-            return next
+            if keep < 16 {
+                parts.context = nil
+                // "<|plamo:tag|>context<|plamo:msg|>" (33) + oldBytes
+                return 33 + oldBytes
+            } else {
+                let nextContext = String(context.prefix(keep))
+                parts.context = nextContext
+                return max(0, oldBytes - PFML3.sanitize(nextContext).utf8.count)
+            }
         }
         return nil
     }

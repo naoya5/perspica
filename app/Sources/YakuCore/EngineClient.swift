@@ -15,6 +15,10 @@ public struct EngineClient: Sendable {
     public let apiKey: String
     public let model: String
     private let session: URLSession
+    private let completionsURL: URL
+    private let healthURL: URL
+    private let tokenizeURL: URL
+    private let authorizationHeader: String
 
     /// `URLSession.shared` writes every response, the streamed translation
     /// included, to `~/Library/Caches/<app>/Cache.db`, where 「履歴とキャッシュを
@@ -23,6 +27,10 @@ public struct EngineClient: Sendable {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // Allow 4 parallel completion slots plus concurrent health/tokenize probes
+        // to reuse persistent HTTP/1.1 keep-alive connections without queueing.
+        configuration.httpMaximumConnectionsPerHost = 8
+        configuration.timeoutIntervalForRequest = 180
         return URLSession(configuration: configuration)
     }()
 
@@ -36,6 +44,10 @@ public struct EngineClient: Sendable {
         self.apiKey = apiKey
         self.model = model
         self.session = session
+        self.completionsURL = baseURL.appendingPathComponent("v1/completions")
+        self.healthURL = baseURL.appendingPathComponent("health")
+        self.tokenizeURL = baseURL.appendingPathComponent("tokenize")
+        self.authorizationHeader = "Bearer \(apiKey)"
     }
 
     /// `GET /health` returns 200 once the model is loaded (503 while loading).
@@ -47,9 +59,9 @@ public struct EngineClient: Sendable {
     /// not answer at all (not listening yet, or gone). llama-server says 503
     /// while the model is still loading and 200 once it can serve requests.
     public func healthStatus(timeout: TimeInterval = 1) async -> Int? {
-        var request = URLRequest(url: baseURL.appendingPathComponent("health"))
+        var request = URLRequest(url: healthURL)
         request.timeoutInterval = timeout
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         do {
             let (_, response) = try await session.data(for: request)
             return (response as? HTTPURLResponse)?.statusCode
@@ -60,9 +72,9 @@ public struct EngineClient: Sendable {
 
     /// Like `healthStatus`, but tells a closed port apart from a slow answer.
     public func healthProbe(timeout: TimeInterval) async -> EngineHealthProbe {
-        var request = URLRequest(url: baseURL.appendingPathComponent("health"))
+        var request = URLRequest(url: healthURL)
         request.timeoutInterval = timeout
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         do {
             let (_, response) = try await session.data(for: request)
             guard let status = (response as? HTTPURLResponse)?.statusCode else { return .timedOut }
@@ -79,57 +91,26 @@ public struct EngineClient: Sendable {
     public func stream(_ completion: CompletionRequest) -> AsyncThrowingStream<String, Error> {
         let client = self
         return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var request = URLRequest(url: client.baseURL.appendingPathComponent("v1/completions"))
-                    request.httpMethod = "POST"
-                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    request.setValue("Bearer \(client.apiKey)", forHTTPHeaderField: "Authorization")
-                    request.httpBody = try completion.body(model: client.model)
-                    request.timeoutInterval = 180
-
-                    let (bytes, response) = try await client.session.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw EngineError.notHTTP
-                    }
-                    guard http.statusCode == 200 else {
-                        throw EngineError.httpStatus(http.statusCode)
-                    }
-
-                    var parser = SSEParser()
-                    var chunk: [UInt8] = []
-                    chunk.reserveCapacity(1024)
-
-                    // The parser is fed whole chunks including the newline that
-                    // ends each line, so it can buffer a partial line itself.
-                    for try await byte in bytes {
-                        if Task.isCancelled { break }
-                        chunk.append(byte)
-                        guard byte == 0x0A else { continue }
-                        for event in parser.feed(chunk) {
-                            if client.handle(event, continuation) { return }
-                        }
-                        chunk.removeAll(keepingCapacity: true)
-                    }
-
-                    if !chunk.isEmpty {
-                        for event in parser.feed(chunk) {
-                            if client.handle(event, continuation) { return }
-                        }
-                    }
-                    for event in parser.finish() {
-                        if client.handle(event, continuation) { return }
-                    }
-                    if Task.isCancelled {
-                        continuation.finish()
-                    } else {
-                        continuation.finish(throwing: EngineError.incomplete)
-                    }
-                } catch {
-                    continuation.finish(throwing: error)
-                }
+            var request = URLRequest(url: client.completionsURL)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(client.authorizationHeader, forHTTPHeaderField: "Authorization")
+            request.timeoutInterval = 180
+            do {
+                request.httpBody = try completion.body(model: client.model)
+            } catch {
+                continuation.finish(throwing: error)
+                return
             }
-            continuation.onTermination = { _ in task.cancel() }
+
+            let delegate = SSEStreamDelegate(continuation: continuation)
+            let dataTask = client.session.dataTask(with: request)
+            dataTask.delegate = delegate
+            continuation.onTermination = { _ in
+                delegate.cancel()
+                dataTask.cancel()
+            }
+            dataTask.resume()
         }
     }
 
@@ -142,11 +123,11 @@ public struct EngineClient: Sendable {
 
     /// The token ids `tokenCount` counts.
     public func tokenize(_ prompt: String, timeout: TimeInterval = 5) async throws -> [Int] {
-        var request = URLRequest(url: baseURL.appendingPathComponent("tokenize"))
+        var request = URLRequest(url: tokenizeURL)
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
             "content": prompt,
             "add_special": true,
@@ -169,47 +150,21 @@ public struct EngineClient: Sendable {
     public func rawCompletion(body: Data, expectsDone: Bool) -> AsyncThrowingStream<Data, Error> {
         let client = self
         return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var request = URLRequest(url: client.baseURL.appendingPathComponent("v1/completions"))
-                    request.httpMethod = "POST"
-                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    request.setValue("Bearer \(client.apiKey)", forHTTPHeaderField: "Authorization")
-                    request.httpBody = body
-                    request.timeoutInterval = 180
-                    let (bytes, response) = try await client.session.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse else { throw EngineError.notHTTP }
-                    guard http.statusCode == 200 else { throw EngineError.httpStatus(http.statusCode) }
-                    var chunk: [UInt8] = []
-                    chunk.reserveCapacity(1024)
-                    var sawDone = false
-                    let doneLine = Array("data: [DONE]".utf8)
-                    for try await byte in bytes {
-                        if Task.isCancelled { break }
-                        chunk.append(byte)
-                        guard byte == 0x0A || chunk.count >= 16 * 1024 else { continue }
-                        if expectsDone, !sawDone, Self.isLine(chunk, doneLine) { sawDone = true }
-                        continuation.yield(Data(chunk))
-                        chunk.removeAll(keepingCapacity: true)
-                    }
-                    if Task.isCancelled {
-                        continuation.finish()
-                        return
-                    }
-                    if !chunk.isEmpty {
-                        if expectsDone, !sawDone, Self.isLine(chunk, doneLine) { sawDone = true }
-                        continuation.yield(Data(chunk))
-                    }
-                    if expectsDone, !sawDone {
-                        continuation.finish(throwing: EngineError.incomplete)
-                    } else {
-                        continuation.finish()
-                    }
-                } catch {
-                    continuation.finish(throwing: error)
-                }
+            var request = URLRequest(url: client.completionsURL)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(client.authorizationHeader, forHTTPHeaderField: "Authorization")
+            request.httpBody = body
+            request.timeoutInterval = 180
+
+            let delegate = RawStreamDelegate(expectsDone: expectsDone, continuation: continuation)
+            let dataTask = client.session.dataTask(with: request)
+            dataTask.delegate = delegate
+            continuation.onTermination = { _ in
+                delegate.cancel()
+                dataTask.cancel()
             }
-            continuation.onTermination = { _ in task.cancel() }
+            dataTask.resume()
         }
     }
 
@@ -220,20 +175,276 @@ public struct EngineClient: Sendable {
         return end == expected.count && line[0..<end].elementsEqual(expected)
     }
 
-    /// Returns true when the stream is finished.
-    private func handle(
-        _ event: SSEParser.Event,
-        _ continuation: AsyncThrowingStream<String, Error>.Continuation
-    ) -> Bool {
-        switch event {
-        case .data(let payload):
-            if let text = SSEParser.text(fromJSON: payload), !text.isEmpty {
-                continuation.yield(text)
-            }
-            return false
-        case .done:
-            continuation.finish()
-            return true
+    static func isLine(_ slice: UnsafeBufferPointer<UInt8>, start: Int, end rawEnd: Int, expected: [UInt8]) -> Bool {
+        var end = rawEnd
+        while end > start, slice[end - 1] == 0x0A || slice[end - 1] == 0x0D { end -= 1 }
+        guard end - start == expected.count else { return false }
+        for i in 0..<expected.count {
+            if slice[start + i] != expected[i] { return false }
         }
+        return true
+    }
+}
+
+/// Chunk-based `URLSessionDataDelegate` for `EngineClient.stream(_:)`.
+/// Receives whole network `Data` buffers directly instead of iterating
+/// `URLSession.AsyncBytes` one byte at a time.
+private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let continuation: AsyncThrowingStream<String, Error>.Continuation
+    private var parser = SSEParser()
+    private var finished = false
+    private var cancelled = false
+
+    init(continuation: AsyncThrowingStream<String, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        finished = true
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        guard let http = response as? HTTPURLResponse else {
+            finished = true
+            lock.unlock()
+            continuation.finish(throwing: EngineError.notHTTP)
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 200 else {
+            finished = true
+            lock.unlock()
+            continuation.finish(throwing: EngineError.httpStatus(http.statusCode))
+            completionHandler(.cancel)
+            return
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        var chunks: [String] = []
+        let sawDone = parser.feedTextChunks(data) { text in
+            chunks.append(text)
+        }
+        if sawDone {
+            finished = true
+        }
+        lock.unlock()
+
+        for text in chunks {
+            continuation.yield(text)
+        }
+        if sawDone {
+            continuation.finish()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        if let error {
+            finished = true
+            let wasCancelled = cancelled
+            lock.unlock()
+            if wasCancelled {
+                continuation.finish()
+            } else {
+                continuation.finish(throwing: error)
+            }
+            return
+        }
+        var chunks: [String] = []
+        let sawDone = parser.finishTextChunks { text in
+            chunks.append(text)
+        }
+        finished = true
+        let wasCancelled = cancelled
+        lock.unlock()
+
+        for text in chunks {
+            continuation.yield(text)
+        }
+        if sawDone || wasCancelled {
+            continuation.finish()
+        } else {
+            continuation.finish(throwing: EngineError.incomplete)
+        }
+    }
+}
+
+/// Chunk-based `URLSessionDataDelegate` for `EngineClient.rawCompletion(body:expectsDone:)`.
+private final class RawStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let doneLine = Array("data: [DONE]".utf8)
+    private static let maxChunkSize = 16 * 1024
+
+    private let lock = NSLock()
+    private let expectsDone: Bool
+    private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+    private var buffer = Data()
+    private var sawDone = false
+    private var finished = false
+    private var cancelled = false
+
+    init(expectsDone: Bool, continuation: AsyncThrowingStream<Data, Error>.Continuation) {
+        self.expectsDone = expectsDone
+        self.continuation = continuation
+        self.buffer.reserveCapacity(1024)
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        finished = true
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        guard let http = response as? HTTPURLResponse else {
+            finished = true
+            lock.unlock()
+            continuation.finish(throwing: EngineError.notHTTP)
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 200 else {
+            finished = true
+            lock.unlock()
+            continuation.finish(throwing: EngineError.httpStatus(http.statusCode))
+            completionHandler(.cancel)
+            return
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        buffer.append(data)
+        let pieces = flushCompletePieces()
+        lock.unlock()
+
+        for piece in pieces {
+            continuation.yield(piece)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        if let error {
+            finished = true
+            let wasCancelled = cancelled
+            lock.unlock()
+            if wasCancelled {
+                continuation.finish()
+            } else {
+                continuation.finish(throwing: error)
+            }
+            return
+        }
+        var tail: Data?
+        if !buffer.isEmpty {
+            if expectsDone, !sawDone {
+                buffer.withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: UInt8.self)
+                    if EngineClient.isLine(ptr, start: 0, end: ptr.count, expected: Self.doneLine) {
+                        sawDone = true
+                    }
+                }
+            }
+            tail = buffer
+            buffer.removeAll(keepingCapacity: false)
+        }
+        finished = true
+        let wasCancelled = cancelled
+        let incomplete = expectsDone && !sawDone
+        lock.unlock()
+
+        if let tail {
+            continuation.yield(tail)
+        }
+        if wasCancelled {
+            continuation.finish()
+        } else if incomplete {
+            continuation.finish(throwing: EngineError.incomplete)
+        } else {
+            continuation.finish()
+        }
+    }
+
+    private func flushCompletePieces() -> [Data] {
+        var pieces: [Data] = []
+        var readOffset = 0
+        let count = buffer.count
+        buffer.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: UInt8.self)
+            guard let base = ptr.baseAddress else { return }
+            while readOffset < count {
+                let remaining = count - readOffset
+                let searchLen = min(remaining, Self.maxChunkSize)
+                let pieceEnd: Int
+                if let nlPtr = memchr(base.advanced(by: readOffset), 0x0A, searchLen) {
+                    pieceEnd = (UnsafePointer(nlPtr.assumingMemoryBound(to: UInt8.self)) - base) + 1
+                } else if remaining >= Self.maxChunkSize {
+                    pieceEnd = readOffset + Self.maxChunkSize
+                } else {
+                    break
+                }
+                if expectsDone, !sawDone,
+                   EngineClient.isLine(ptr, start: readOffset, end: pieceEnd, expected: Self.doneLine) {
+                    sawDone = true
+                }
+                pieces.append(Data(bytes: base.advanced(by: readOffset), count: pieceEnd - readOffset))
+                readOffset = pieceEnd
+            }
+        }
+        if readOffset == count {
+            buffer.removeAll(keepingCapacity: true)
+        } else if readOffset > 0 {
+            buffer.removeFirst(readOffset)
+        }
+        return pieces
     }
 }
