@@ -89,12 +89,6 @@ struct ManagerGlossaryView: View {
         List(selection: $model.selectedGlossary) {
             ForEach(model.glossary) { entry in
                 row(entry)
-                    .listRowInsets(EdgeInsets(
-                        top: 2,
-                        leading: Design.Space.l,
-                        bottom: 2,
-                        trailing: Design.Space.l
-                    ))
                     .tag(entry.persistentModelID)
             }
             .onMove { indices, destination in
