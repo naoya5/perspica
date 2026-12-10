@@ -106,18 +106,10 @@ extension PDFTypesetter {
     /// Distance between two baselines. The original leading is honoured as long as it stays
     /// inside the range that keeps Japanese readable at the chosen size.
     private static func lineAdvance(_ input: PDFTypesetInput, size: CGFloat) -> CGFloat {
-        let original: CGFloat
-        if input.lineCount > 1 {
-            // Paragraph bounds span from the bottom of the last line to the top of
-            // the first line: (lineCount - 1) * leading + fontSize.
-            if input.box.height > input.fontSize {
-                original = (input.box.height - input.fontSize) / CGFloat(input.lineCount - 1)
-            } else {
-                original = input.box.height / CGFloat(input.lineCount)
-            }
-        } else {
-            original = input.fontSize * 1.2
-        }
+        // The box is the glyph extent, (lines - 1) × leading + font size, while a laid-out
+        // line is ascent + descent tall. Dividing the whole box by the line count keeps the
+        // two measures in step, so the same number of lines fits again after a mild shrink.
+        let original = input.lineCount > 1 ? input.box.height / CGFloat(input.lineCount) : input.fontSize * 1.2
         return min(max(original, size * 1.15), size * 1.5)
     }
 
