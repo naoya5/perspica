@@ -240,15 +240,23 @@ enum PDFLayoutColumns {
 /// Clusters painted graphics into figure regions.
 enum PDFLayoutFigures {
     /// Regions big enough to hold a figure. Thin rules, underlines and page-sized
-    /// backgrounds are dropped so that captions and footnotes stay text.
-    static func regions(graphics: [PDFGraphic], pageBox: CGRect) -> [CGRect] {
+    /// backgrounds are dropped so that captions and footnotes stay text. A form
+    /// that holds most of the page's text is the page body, not a figure: a page
+    /// printed to PDF through Quartz is one form whose /BBox fits the text.
+    static func regions(graphics: [PDFGraphic], pageBox: CGRect,
+                        lines: [LayoutLine] = []) -> [CGRect] {
         let pageArea = max(pageBox.width * pageBox.height, 1)
+        let pageText = lines.reduce(0) { $0 + $1.nonSpace }
         var boxes: [CGRect] = []
         for graphic in graphics {
             let box = graphic.bounds.intersection(pageBox)
             guard !box.isNull, box.width > 1, box.height > 1 else { continue }
             guard box.width * box.height < 0.8 * pageArea else { continue }
             if graphic.kind == .path, isRule(box) { continue }
+            if graphic.kind == .form, pageText > 0 {
+                let inside = lines.reduce(0) { box.contains($1.bounds) ? $0 + $1.nonSpace : $0 }
+                if inside * 2 > pageText { continue }
+            }
             boxes.append(box)
         }
         guard !boxes.isEmpty else { return [] }

@@ -18,7 +18,7 @@ public enum PDFLayoutAnalyzer {
         var lines = PDFLayoutGlyphs.lines(from: prepared)
         guard !lines.isEmpty else { return [] }
         let box = resolvedPageBox(lines: lines, given: pageBox)
-        let figures = PDFLayoutFigures.regions(graphics: graphics, pageBox: box)
+        let figures = PDFLayoutFigures.regions(graphics: graphics, pageBox: box, lines: lines)
         let rules = PDFLayoutFigures.rules(graphics: graphics)
         let tables = PDFLayoutTables.regions(lines: lines, graphics: graphics, pageBox: box)
         let gutter = PDFLayoutColumns.gutter(lines: lines, tables: tables, figures: figures)

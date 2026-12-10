@@ -813,6 +813,35 @@ struct PDFLayoutDefectTests {
         }
     }
 
+    @Test("a form that holds the page body is not a figure, a form beside the body is")
+    func pageBodyFormIsNotAFigure() {
+        // A page printed to PDF through Quartz: one form whose /BBox fits the text.
+        var reprint = Page()
+        for offset in 0..<6 {
+            reprint.run("The encoder is composed of a stack of identical layers here", x: 108,
+                        y: 700 - CGFloat(offset) * 12)
+        }
+        reprint.graphics.append(PDFGraphic(kind: .form,
+                                           bounds: CGRect(x: 100, y: 34, width: 418, height: 686)))
+        let reprintLines = PDFLayoutGlyphs.lines(from: PDFLayoutGlyphs.prepare(reprint.glyphs))
+        #expect(PDFLayoutFigures.regions(graphics: reprint.graphics, pageBox: reprint.box,
+                                         lines: reprintLines).isEmpty)
+        #expect(reprint.paragraphs().contains { $0.role == .body && text($0).hasPrefix("The encoder") })
+
+        // A figure drawn as a form, with one label inside, above the body text.
+        var figure = Page()
+        figure.run("Multi-Head Attention", x: 200, y: 650)
+        for offset in 0..<6 {
+            figure.run("The encoder is composed of a stack of identical layers here", x: 108,
+                       y: 400 - CGFloat(offset) * 12)
+        }
+        let figureBox = CGRect(x: 150, y: 500, width: 300, height: 200)
+        figure.graphics.append(PDFGraphic(kind: .form, bounds: figureBox))
+        let figureLines = PDFLayoutGlyphs.lines(from: PDFLayoutGlyphs.prepare(figure.glyphs))
+        #expect(PDFLayoutFigures.regions(graphics: figure.graphics, pageBox: figure.box,
+                                         lines: figureLines) == [figureBox])
+    }
+
     @Test("labels and fragments on both sides do not split a single column")
     func figureLabelsDoNotMakeColumns() {
         var page = Page()
