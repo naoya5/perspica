@@ -375,6 +375,14 @@ private struct OverlaySettingsTab: View {
             } footer: {
                 Text("訳は元の文字の位置に重ねて出ます。小さすぎる文字は訳しません。")
             }
+
+            Section {
+                Toggle("既定でライブ追従を有効にする", isOn: $settings.overlayLiveFollowDefault)
+            } header: {
+                Text("ライブ追従")
+            } footer: {
+                Text("オンにすると、画面翻訳を開いたときからスクロールに合わせて訳文を自動で追従します。オーバーレイ表示中は L キーでも切り替えられます。")
+            }
         }
         .formStyle(.grouped)
         .padding(.vertical, 4)

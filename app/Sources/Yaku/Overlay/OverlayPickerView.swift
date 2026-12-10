@@ -16,6 +16,7 @@ final class OverlayPickerWindow: NSPanel {
 struct OverlayPickerView: View {
     @Bindable var model: OverlayPickerModel
     var onSelectMode: (OverlayPickMode) -> Void
+    var onToggleLiveFollow: () -> Void = {}
 
     @Namespace private var modeNamespace
 
@@ -45,7 +46,7 @@ struct OverlayPickerView: View {
         }
     }
 
-    private let capsuleSize = CGSize(width: 264, height: 32)
+    private let capsuleSize = CGSize(width: 356, height: 32)
     private let capsuleTop: CGFloat = 60
 
     /// The white 1pt outline around the window under the cursor, or the region
@@ -66,13 +67,17 @@ struct OverlayPickerView: View {
         }
     }
 
-    /// `ウィンドウ｜範囲｜画面全体`, a single glass capsule (SPEC 4.6 の 1).
+    /// `ウィンドウ｜範囲｜画面全体｜ライブ`, a single glass capsule (SPEC 4.6 の 1).
     private var capsule: some View {
         GlassEffectContainer(spacing: 4) {
             HStack(spacing: 4) {
                 ForEach(OverlayPickMode.allCases) { mode in
                     segment(mode)
                 }
+                Divider()
+                    .frame(height: 16)
+                    .padding(.horizontal, 2)
+                liveToggle
             }
             .padding(3)
             .yakuGlass(in: .capsule)
@@ -81,6 +86,33 @@ struct OverlayPickerView: View {
         .padding(.top, capsuleTop)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("選ぶ範囲")
+    }
+
+    private var liveToggle: some View {
+        let active = model.liveFollow
+        return Button {
+            withAnimation(.snappy(duration: 0.2)) { onToggleLiveFollow() }
+        } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(active ? Color.green : Color.secondary.opacity(0.45))
+                    .frame(width: 6, height: 6)
+                Text("ライブ")
+                    .font(.system(size: 12))
+                Text("L")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+            .foregroundStyle(active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(active ? .regular.interactive() : .identity, in: .capsule)
+        .help("スクロールに合わせて自動で追従する（L）")
+        .accessibilityLabel("ライブ追従")
+        .accessibilityAddTraits(active ? [.isSelected] : [])
     }
 
     private func segment(_ mode: OverlayPickMode) -> some View {
@@ -109,8 +141,9 @@ struct OverlayPickerView: View {
 final class OverlayPickerController {
     let model = OverlayPickerModel()
 
-    /// Called with the chosen region in global CoreGraphics points.
-    var onSelect: ((CGRect) -> Void)?
+    /// Called with the chosen region in global CoreGraphics points and
+    /// whether live-follow mode was enabled in the picker.
+    var onSelect: ((CGRect, Bool) -> Void)?
     var onCancel: (() -> Void)?
 
     private var window: OverlayPickerWindow?
@@ -129,19 +162,26 @@ final class OverlayPickerController {
         guard let screen = screen ?? OverlayPickerPlacement.screenForMouse() else { return }
         self.screen = screen
         model.mode = .window
+        model.liveFollow = AppSettings.shared.overlayLiveFollowDefault
         model.dragRect = nil
         model.screenSize = screen.frame.size
         model.cursor = windowPoint(NSEvent.mouseLocation)
         model.windowRect = findWindow(under: NSEvent.mouseLocation)
 
-        let hosting = NSHostingView(rootView: OverlayPickerView(model: model, onSelectMode: { [weak self] mode in
-            guard let self else { return }
-            self.model.mode = mode
-            if mode == .region {
-                // A region needs a drag; nothing is selected yet.
-                self.model.dragRect = nil
+        let hosting = NSHostingView(rootView: OverlayPickerView(
+            model: model,
+            onSelectMode: { [weak self] mode in
+                guard let self else { return }
+                self.model.mode = mode
+                if mode == .region {
+                    // A region needs a drag; nothing is selected yet.
+                    self.model.dragRect = nil
+                }
+            },
+            onToggleLiveFollow: { [weak self] in
+                self?.model.liveFollow.toggle()
             }
-        }))
+        ))
         hosting.frame = CGRect(origin: .zero, size: screen.frame.size)
 
         let window = OverlayPickerWindow(
@@ -300,6 +340,9 @@ final class OverlayPickerController {
             return true
         case "2": model.mode = .region; return true
         case "3": model.mode = .fullScreen; return true
+        case "l", "L":
+            model.liveFollow.toggle()
+            return true
         default: return false
         }
     }
@@ -342,10 +385,11 @@ final class OverlayPickerController {
         guard let screen else { return }
         let appKitGlobal = local.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
         let cg = ScreenGeometry.cgRect(fromAppKit: appKitGlobal)
-        AppLog.write("overlay picker: selected \(cg)")
+        let live = model.liveFollow
+        AppLog.write("overlay picker: selected \(cg) live=\(live)")
         let callback = onSelect
         hide()
-        callback?(cg)
+        callback?(cg, live)
     }
 
     private func cancel() {

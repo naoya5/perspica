@@ -40,6 +40,7 @@ final class AppSettings {
         static let pdfMakeDual = "pdfMakeDual"
         static let overlayLanguage = "overlayLanguage"
         static let overlayMinScale = "overlayMinScale"
+        static let overlayLiveFollowDefault = "overlayLiveFollowDefault"
         static let keepHistory = "keepHistory"
         static let historyRetentionDays = "historyRetentionDays"
         static let licenseConsent = "licenseConsent"
@@ -54,7 +55,7 @@ final class AppSettings {
             selectionShortcut, panelShortcut, screenShortcut,
             engineIdleMinutes, selectedModelID, modelPath,
             pdfOutputSameFolder, pdfOutputFolder, pdfOpenWhenDone, pdfMakeDual,
-            overlayLanguage, overlayMinScale,
+            overlayLanguage, overlayMinScale, overlayLiveFollowDefault,
             keepHistory, historyRetentionDays,
             licenseConsent, hasSeenOnboarding,
             manualPairSource, manualPairTarget,
@@ -289,6 +290,11 @@ final class AppSettings {
     var overlayMinScale: Double {
         get { double(Key.overlayMinScale, default: 0.7) }
         set { store(Key.overlayMinScale, newValue) }
+    }
+
+    var overlayLiveFollowDefault: Bool {
+        get { bool(Key.overlayLiveFollowDefault, default: false) }
+        set { store(Key.overlayLiveFollowDefault, newValue) }
     }
 
     // MARK: プライバシー

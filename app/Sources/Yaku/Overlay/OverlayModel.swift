@@ -11,6 +11,9 @@ struct OverlayBlock: Identifiable, Sendable {
     /// Where the block sits in the overlay window, AppKit coordinates (origin
     /// at the window's bottom left).
     let frame: CGRect
+    /// The original OCR bounding box in captured image pixels (top-left origin),
+    /// used for cross-frame matching in live-follow mode.
+    let pixelRect: CGRect
     /// One original line's height in the window's points (the block is
     /// several lines tall, so its frame cannot stand in for this). Measured
     /// from the picture's ink, not from Vision's box (`TextInk`), because the
@@ -73,6 +76,15 @@ final class OverlayModel {
     var optionDown = false
     /// Toggled by the band's 「原文を表示」 item.
     var showSource = false
+    /// Whether scroll-following live screen translation is active.
+    var isLiveFollowEnabled = false
+    /// Temporarily suspends live recaptures without leaving live mode.
+    var isLivePaused = false
+    /// True while a debounced live recapture and OCR diff is running.
+    var isLiveUpdating = false
+    /// False for static demo images or permission screens where live recapture
+    /// is unavailable.
+    var canUseLiveFollow = true
     /// The window's size in points, so a block's SwiftUI offset can be worked
     /// out from its AppKit rect.
     var windowHeight: CGFloat = 0
@@ -87,8 +99,11 @@ final class OverlayModel {
     var backdropScale: CGFloat = 1
 
     /// The band sits in the same place the controller reports to the window.
-    static let bandSize = CGSize(width: 400, height: 44)
+    static let bandSize = CGSize(width: 536, height: 44)
     static let bandInset: CGFloat = 24
+    /// Subtle top-center pill shown while live-follow mode is active.
+    static let liveBadgeSize = CGSize(width: 244, height: 32)
+    static let liveBadgeTopInset: CGFloat = 18
     /// How much room is left between a block that grew to the right and the
     /// block it grew towards (SPEC 4.6 の 3).
     static let widenGap: CGFloat = 8
@@ -102,6 +117,15 @@ final class OverlayModel {
         )
     }
 
+    static func liveBadgeRect(windowSize: CGSize) -> CGRect {
+        CGRect(
+            x: (windowSize.width - liveBadgeSize.width) / 2,
+            y: windowSize.height - liveBadgeTopInset - liveBadgeSize.height,
+            width: liveBadgeSize.width,
+            height: liveBadgeSize.height
+        )
+    }
+
     /// How many blocks have a translation yet, for the log.
     var translatedCount: Int { blocks.filter(\.hasTranslation).count }
 
@@ -111,6 +135,10 @@ final class OverlayModel {
         hitRects = []
         toast = nil
         showSource = false
+        isLiveFollowEnabled = false
+        isLivePaused = false
+        isLiveUpdating = false
+        canUseLiveFollow = true
         backdrop = nil
         backdropScale = 1
     }

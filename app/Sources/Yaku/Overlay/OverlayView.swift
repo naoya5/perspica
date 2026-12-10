@@ -61,6 +61,8 @@ struct OverlayActions {
     var copyAll: () -> Void = {}
     var close: () -> Void = {}
     var toggleSource: () -> Void = {}
+    var toggleLiveFollow: () -> Void = {}
+    var toggleLivePause: () -> Void = {}
     var openSettings: () -> Void = {}
     var openModels: () -> Void = {}
     var openLogs: () -> Void = {}
@@ -87,7 +89,7 @@ struct OverlayRootView: View {
                     .allowsHitTesting(false)
             }
 
-            ForEach(model.blocks) { block in
+            ForEach(Array(model.blocks.enumerated()), id: \.element.id) { index, block in
                 if block.hasTranslation {
                     let displayFrame = showsSource ? block.frame : (block.resolvedFrame ?? block.frame)
                     Button {
@@ -104,12 +106,13 @@ struct OverlayRootView: View {
                         }
                         .accessibilityHint("この訳文をコピー")
                         .offset(x: displayFrame.minX - 2, y: model.windowHeight - displayFrame.maxY - 1)
+                        .animation(model.isLiveFollowEnabled ? .easeOut(duration: 0.14) : nil, value: displayFrame)
                         // SwiftUI otherwise hands the blocks to VoiceOver in the
                         // order the translations arrived, which is not the order
                         // they are read in (measured: 0, 1, 4, 2, 3 for the
                         // article sample). Priority sorts them back into the
                         // reading order the model already holds (SPEC 18).
-                        .accessibilitySortPriority(Double(model.blocks.count - block.id))
+                        .accessibilitySortPriority(Double(max(0, model.blocks.count - index)))
                 }
             }
 
@@ -140,6 +143,10 @@ struct OverlayRootView: View {
                 readingIndicator
             }
 
+            if model.isLiveFollowEnabled {
+                liveBadge
+            }
+
             if let toast = model.toast {
                 toastView(toast)
             }
@@ -166,6 +173,16 @@ struct OverlayRootView: View {
                 HStack(spacing: 8) {
                     bandButton("原文を表示", systemImage: "text.alignleft", shortcut: "⌥", active: showsSource) {
                         actions.toggleSource()
+                    }
+                    if model.canUseLiveFollow {
+                        bandButton(
+                            model.isLiveFollowEnabled ? "ライブ中" : "ライブ追従",
+                            systemImage: "dot.radiowaves.left.and.right",
+                            shortcut: "L",
+                            active: model.isLiveFollowEnabled
+                        ) {
+                            actions.toggleLiveFollow()
+                        }
                     }
                     bandButton("すべてコピー", systemImage: "doc.on.doc", shortcut: "⌘C", active: false) {
                         actions.copyAll()
@@ -209,6 +226,58 @@ struct OverlayRootView: View {
         .background(active ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: .capsule)
         .help("\(title)（\(shortcut)）")
         .accessibilityLabel(title)
+    }
+
+    /// Subtle top-center indicator while live-follow mode is active, with
+    /// one-click pause/resume and stop controls.
+    private var liveBadge: some View {
+        GeometryReader { proxy in
+            let rect = OverlayModel.liveBadgeRect(windowSize: proxy.size)
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(model.isLivePaused ? Color.orange : Color.green)
+                        .frame(width: 7, height: 7)
+                    Text(model.isLivePaused ? "ライブ一時停止" : "ライブ")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.primary)
+                    if model.isLiveUpdating && !model.isLivePaused {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                }
+                Divider()
+                    .frame(height: 12)
+                Button {
+                    actions.toggleLivePause()
+                } label: {
+                    Image(systemName: model.isLivePaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .help(model.isLivePaused ? "ライブ追従を再開" : "ライブ追従を一時停止")
+                .accessibilityLabel(model.isLivePaused ? "ライブ追従を再開" : "ライブ追従を一時停止")
+
+                Button {
+                    actions.toggleLiveFollow()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .help("ライブ追従を停止（L）")
+                .accessibilityLabel("ライブ追従を停止")
+            }
+            .padding(.horizontal, 12)
+            .frame(width: rect.width, height: rect.height)
+            .yakuGlass(in: .capsule)
+            .position(x: rect.midX, y: proxy.size.height - rect.midY)
+        }
+        .allowsHitTesting(true)
     }
 
     /// Shown while the capture is being read, above the band.
