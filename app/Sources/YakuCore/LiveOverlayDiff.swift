@@ -1,16 +1,21 @@
 import CoreGraphics
 import Foundation
 
-/// Lightweight frame-change detection and block-level differential matching for
-/// scroll-following live screen translation.
+/// Lightweight frame-change detection, vertical scroll estimation, adaptive
+/// polling backoff, and block-level differential matching for scroll-following
+/// live screen translation.
 ///
-/// The pipeline runs in two stages:
+/// The pipeline runs in three stages:
 /// 1. `FrameFingerprint` downsamples a `PixelImage` to a compact luminance grid
-///    so static frames skip Vision OCR and translation completely.
-/// 2. `diff(previous:next:)` matches OCR blocks across consecutive frames by
-///    normalized text and spatial proximity, carrying over existing
-///    translations to moved coordinates, dropping blocks that scrolled off
-///    screen, and isolating newly appeared blocks for translation.
+///    and horizontal band profile in a single tight pass so static frames skip
+///    Vision OCR and translation completely.
+/// 2. `estimateVerticalScroll(from:to:)` correlates horizontal luminance bands
+///    (verified against the 2D grid) to estimate vertical scroll displacement
+///    in image pixels.
+/// 3. `diff(previous:next:estimatedScrollDy:)` matches OCR blocks across frames
+///    using scroll-predicted coordinates, carrying over existing translations
+///    to moved positions, reporting off-screen `removedIDs` for immediate
+///    cancellation, and isolating newly appeared blocks for translation.
 public enum LiveOverlayDiff {
     /// Default grid dimension along each axis (32 x 32 = 1,024 samples).
     public static let defaultGridSize = 32
@@ -21,7 +26,7 @@ public enum LiveOverlayDiff {
     /// trigger OCR on a new live frame.
     public static let defaultChangeThreshold: Double = 0.015
 
-    /// Compact luminance fingerprint of a captured frame.
+    /// Compact luminance fingerprint and horizontal band profile of a captured frame.
     public struct FrameFingerprint: Sendable, Equatable {
         public let imageWidth: Int
         public let imageHeight: Int
@@ -29,19 +34,90 @@ public enum LiveOverlayDiff {
         public let gridHeight: Int
         /// Row-major quantized luminance values (0...255).
         public let samples: [UInt8]
+        /// Mean luminance per horizontal band (`gridHeight` elements), used for
+        /// fast vertical scroll offset estimation.
+        public let rowProfile: [UInt8]
 
         public init(
             imageWidth: Int,
             imageHeight: Int,
             gridWidth: Int,
             gridHeight: Int,
-            samples: [UInt8]
+            samples: [UInt8],
+            rowProfile: [UInt8] = []
         ) {
             self.imageWidth = imageWidth
             self.imageHeight = imageHeight
             self.gridWidth = gridWidth
             self.gridHeight = gridHeight
             self.samples = samples
+            if rowProfile.count == gridHeight || gridHeight == 0 || gridWidth == 0 {
+                self.rowProfile = rowProfile
+            } else {
+                self.rowProfile = LiveOverlayDiff.computeRowProfile(
+                    samples: samples,
+                    gridWidth: gridWidth,
+                    gridHeight: gridHeight
+                )
+            }
+        }
+    }
+
+    /// Estimated vertical scroll displacement between two consecutive frames.
+    ///
+    /// `dyPixels` follows top-left image coordinates: negative when content
+    /// shifted upward on screen (user scrolled down), positive when content
+    /// shifted downward (user scrolled up).
+    public struct VerticalScrollEstimate: Sendable, Equatable {
+        public let dyPixels: CGFloat
+        public let gridRowShift: Int
+        /// Normalized match quality in `0.0...1.0` (higher is more confident).
+        public let confidence: Double
+
+        public init(dyPixels: CGFloat, gridRowShift: Int, confidence: Double) {
+            self.dyPixels = dyPixels
+            self.gridRowShift = gridRowShift
+            self.confidence = confidence
+        }
+    }
+
+    /// Adaptive polling schedule that responds quickly right after scrolling
+    /// and backs off progressively while the screen remains static.
+    public struct AdaptiveBackoff: Sendable, Equatable {
+        /// Debounce delay after a scroll event (380 ms).
+        public static let scrollDebounceNanoseconds: UInt64 = 380_000_000
+        /// Debounce delay after a drag or app switch (450 ms).
+        public static let activityDebounceNanoseconds: UInt64 = 450_000_000
+
+        /// Progressive polling intervals by consecutive unchanged frame count:
+        /// 420 ms -> 750 ms -> 1.2 s -> 2.0 s.
+        public static let pollScheduleNanoseconds: [UInt64] = [
+            420_000_000,
+            750_000_000,
+            1_200_000_000,
+            2_000_000_000,
+        ]
+
+        public private(set) var unchangedStreak: Int = 0
+
+        public init(unchangedStreak: Int = 0) {
+            self.unchangedStreak = max(0, unchangedStreak)
+        }
+
+        /// Current polling interval in nanoseconds.
+        public var currentIntervalNanoseconds: UInt64 {
+            let index = min(unchangedStreak, Self.pollScheduleNanoseconds.count - 1)
+            return Self.pollScheduleNanoseconds[index]
+        }
+
+        /// Records an unchanged frame, stepping up toward the idle ceiling.
+        public mutating func recordUnchanged() {
+            unchangedStreak = min(unchangedStreak + 1, Self.pollScheduleNanoseconds.count - 1)
+        }
+
+        /// Resets back to the fastest interval after a scroll or frame change.
+        public mutating func resetForActivity() {
+            unchangedStreak = 0
         }
     }
 
@@ -116,62 +192,112 @@ public enum LiveOverlayDiff {
 
     // MARK: - Frame fingerprinting
 
-    /// Computes a lightweight luminance grid fingerprint for `image`.
+    /// Computes a lightweight luminance grid fingerprint and horizontal band
+    /// profile for `image` in a single tight pass.
     public static func fingerprint(
         of image: PixelImage,
         gridWidth: Int = defaultGridSize,
         gridHeight: Int = defaultGridSize
     ) -> FrameFingerprint {
-        guard image.width > 0, image.height > 0, gridWidth > 0, gridHeight > 0 else {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0, gridWidth > 0, gridHeight > 0 else {
             return FrameFingerprint(
-                imageWidth: image.width,
-                imageHeight: image.height,
+                imageWidth: width,
+                imageHeight: height,
                 gridWidth: 0,
                 gridHeight: 0,
-                samples: []
+                samples: [],
+                rowProfile: []
             )
         }
 
-        let cols = min(gridWidth, image.width)
-        let rows = min(gridHeight, image.height)
-        var samples: [UInt8] = []
-        samples.reserveCapacity(cols * rows)
-
-        let bytes = image.pixels
-        let pixelCount = image.width * image.height
-        guard bytes.count >= pixelCount * 4 else {
+        let pixelCount = width * height
+        guard image.pixels.count >= pixelCount * 4 else {
             return FrameFingerprint(
-                imageWidth: image.width,
-                imageHeight: image.height,
+                imageWidth: width,
+                imageHeight: height,
                 gridWidth: 0,
                 gridHeight: 0,
-                samples: []
+                samples: [],
+                rowProfile: []
             )
         }
 
-        for row in 0..<rows {
-            // Sample at the center of each grid cell so edges and borders stay stable.
-            let y = min(image.height - 1, ((row * 2 + 1) * image.height) / (rows * 2))
-            let rowOffset = y * image.width
+        let cols = min(gridWidth, width)
+        let rows = min(gridHeight, height)
+        let totalSamples = cols * rows
+        let twoCols = cols * 2
+        let twoRows = rows * 2
+
+        // Precompute column byte offsets once per frame (stack-sized for 32 cols).
+        let colByteOffsets = Array<Int>(unsafeUninitializedCapacity: cols) { buffer, initializedCount in
             for col in 0..<cols {
-                let x = min(image.width - 1, ((col * 2 + 1) * image.width) / (cols * 2))
-                let offset = (rowOffset + x) * 4
-                let r = Int(bytes[offset])
-                let g = Int(bytes[offset + 1])
-                let b = Int(bytes[offset + 2])
-                // Rec. 601 integer luminance approximation (77 + 150 + 29 = 256).
-                let luma = (77 * r + 150 * g + 29 * b) >> 8
-                samples.append(UInt8(clamping: luma))
+                let x = min(width - 1, ((col * 2 + 1) * width) / twoCols)
+                buffer[col] = x &* 4
+            }
+            initializedCount = cols
+        }
+
+        var rowProfile = [UInt8](repeating: 0, count: rows)
+        let samples = Array<UInt8>(unsafeUninitializedCapacity: totalSamples) { outSamples, initializedCount in
+            image.pixels.withUnsafeBufferPointer { pixelBuffer in
+                guard let base = pixelBuffer.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                colByteOffsets.withUnsafeBufferPointer { colBuffer in
+                    guard let colOffsets = colBuffer.baseAddress else {
+                        initializedCount = 0
+                        return
+                    }
+                    var writeIndex = 0
+                    let rowStrideBytes = width &* 4
+                    for row in 0..<rows {
+                        let y = min(height - 1, ((row * 2 + 1) * height) / twoRows)
+                        let rowBase = base.advanced(by: y &* rowStrideBytes)
+                        var rowSum = 0
+                        for col in 0..<cols {
+                            let pixelPtr = rowBase.advanced(by: colOffsets[col])
+                            let r = Int(pixelPtr[0])
+                            let g = Int(pixelPtr[1])
+                            let b = Int(pixelPtr[2])
+                            // Rec. 601 integer luminance approximation (77 + 150 + 29 = 256).
+                            let luma = (77 &* r &+ 150 &* g &+ 29 &* b) >> 8
+                            outSamples[writeIndex] = UInt8(truncatingIfNeeded: luma)
+                            rowSum &+= luma
+                            writeIndex &+= 1
+                        }
+                        rowProfile[row] = UInt8(truncatingIfNeeded: rowSum / cols)
+                    }
+                    initializedCount = writeIndex
+                }
             }
         }
 
         return FrameFingerprint(
-            imageWidth: image.width,
-            imageHeight: image.height,
+            imageWidth: width,
+            imageHeight: height,
             gridWidth: cols,
             gridHeight: rows,
-            samples: samples
+            samples: samples,
+            rowProfile: rowProfile
         )
+    }
+
+    private static func computeRowProfile(samples: [UInt8], gridWidth: Int, gridHeight: Int) -> [UInt8] {
+        guard gridWidth > 0, gridHeight > 0, samples.count == gridWidth * gridHeight else { return [] }
+        return Array<UInt8>(unsafeUninitializedCapacity: gridHeight) { buffer, initializedCount in
+            for row in 0..<gridHeight {
+                let start = row * gridWidth
+                var sum = 0
+                for col in 0..<gridWidth {
+                    sum &+= Int(samples[start + col])
+                }
+                buffer[row] = UInt8(truncatingIfNeeded: sum / gridWidth)
+            }
+            initializedCount = gridHeight
+        }
     }
 
     /// Fraction of sampled grid cells (0.0...1.0) whose luminance changed by
@@ -188,17 +314,23 @@ public enum LiveOverlayDiff {
               previous.samples.count == current.samples.count else {
             return 1.0
         }
-        guard !previous.samples.isEmpty else { return 0.0 }
+        let count = previous.samples.count
+        guard count > 0 else { return 0.0 }
 
         let tolerance = Int(pixelTolerance)
         var changed = 0
-        for index in previous.samples.indices {
-            let delta = abs(Int(previous.samples[index]) - Int(current.samples[index]))
-            if delta > tolerance {
-                changed += 1
+        previous.samples.withUnsafeBufferPointer { prevBuf in
+            current.samples.withUnsafeBufferPointer { currBuf in
+                guard let p = prevBuf.baseAddress, let c = currBuf.baseAddress else { return }
+                for index in 0..<count {
+                    let delta = Int(p[index]) - Int(c[index])
+                    if delta > tolerance || delta < -tolerance {
+                        changed &+= 1
+                    }
+                }
             }
         }
-        return Double(changed) / Double(previous.samples.count)
+        return Double(changed) / Double(count)
     }
 
     /// Returns true when `current` differs enough from `previous` to warrant
@@ -211,6 +343,144 @@ public enum LiveOverlayDiff {
     ) -> Bool {
         guard let previous else { return true }
         return differenceRatio(between: previous, and: current, pixelTolerance: pixelTolerance) >= threshold
+    }
+
+    // MARK: - Vertical scroll estimation
+
+    /// Estimates vertical scroll displacement (`dyPixels`) between two frames
+    /// by correlating their horizontal luminance profiles and verifying the top
+    /// shift candidates against the 2D luminance grid.
+    ///
+    /// Returns `nil` when frames differ in dimensions, have insufficient
+    /// vertical contrast (e.g. solid background), or show no clear vertical shift.
+    public static func estimateVerticalScroll(
+        from previous: FrameFingerprint,
+        to current: FrameFingerprint
+    ) -> VerticalScrollEstimate? {
+        let rows = previous.gridHeight
+        let cols = previous.gridWidth
+        guard rows >= 6,
+              cols > 0,
+              previous.imageWidth == current.imageWidth,
+              previous.imageHeight == current.imageHeight,
+              previous.gridWidth == current.gridWidth,
+              previous.gridHeight == current.gridHeight,
+              previous.rowProfile.count == rows,
+              current.rowProfile.count == rows,
+              previous.samples.count == rows * cols,
+              current.samples.count == rows * cols else {
+            return nil
+        }
+
+        // Guard against flat/uniform frames where any shift would score near zero.
+        guard hasVerticalStructure(previous.rowProfile),
+              hasVerticalStructure(current.rowProfile) else {
+            return nil
+        }
+
+        let minOverlapRows = max(4, rows / 4)
+        let maxShift = rows - minOverlapRows
+        guard maxShift >= 1 else { return nil }
+
+        let zero2DMAD = gridRowShiftMAD(previous: previous, current: current, shift: 0)
+
+        // Stage 1: Score all candidate shifts with the 1D horizontal band profile.
+        var bestCandidates: [(shift: Int, profileMAD: Double)] = []
+        bestCandidates.reserveCapacity(4)
+
+        for shift in -maxShift...maxShift where shift != 0 {
+            let mad = profileShiftMAD(previous.rowProfile, current.rowProfile, shift: shift)
+            if bestCandidates.count < 4 {
+                bestCandidates.append((shift, mad))
+                bestCandidates.sort { $0.profileMAD < $1.profileMAD }
+            } else if mad < bestCandidates[3].profileMAD {
+                bestCandidates[3] = (shift, mad)
+                bestCandidates.sort { $0.profileMAD < $1.profileMAD }
+            }
+        }
+
+        // Stage 2: Verify the top 1D candidates against the full 2D luminance grid.
+        var bestShift = 0
+        var best2DMAD = Double.greatestFiniteMagnitude
+        for candidate in bestCandidates {
+            let mad2D = gridRowShiftMAD(previous: previous, current: current, shift: candidate.shift)
+            if mad2D < best2DMAD {
+                best2DMAD = mad2D
+                bestShift = candidate.shift
+            }
+        }
+
+        // Require a clear improvement over the unshifted alignment and low residual error.
+        guard bestShift != 0,
+              zero2DMAD > 2.0,
+              best2DMAD < zero2DMAD * 0.72,
+              best2DMAD <= 18.0 else {
+            return nil
+        }
+
+        let confidence = min(1.0, max(0.0, 1.0 - (best2DMAD / max(zero2DMAD, 1.0))))
+        let pixelsPerGridRow = CGFloat(current.imageHeight) / CGFloat(rows)
+        let dyPixels = CGFloat(bestShift) * pixelsPerGridRow
+        return VerticalScrollEstimate(
+            dyPixels: dyPixels,
+            gridRowShift: bestShift,
+            confidence: confidence
+        )
+    }
+
+    private static func hasVerticalStructure(_ profile: [UInt8]) -> Bool {
+        guard let first = profile.first else { return false }
+        var minVal = first
+        var maxVal = first
+        for value in profile {
+            if value < minVal { minVal = value }
+            if value > maxVal { maxVal = value }
+        }
+        return Int(maxVal) - Int(minVal) >= 12
+    }
+
+    private static func profileShiftMAD(_ previous: [UInt8], _ current: [UInt8], shift: Int) -> Double {
+        let rows = previous.count
+        let startPrev = max(0, -shift)
+        let endPrev = min(rows, rows - shift)
+        let overlap = endPrev - startPrev
+        guard overlap > 0 else { return Double.greatestFiniteMagnitude }
+
+        var sum = 0
+        for row in startPrev..<endPrev {
+            let delta = Int(previous[row]) - Int(current[row + shift])
+            sum &+= delta >= 0 ? delta : -delta
+        }
+        return Double(sum) / Double(overlap)
+    }
+
+    private static func gridRowShiftMAD(
+        previous: FrameFingerprint,
+        current: FrameFingerprint,
+        shift: Int
+    ) -> Double {
+        let rows = previous.gridHeight
+        let cols = previous.gridWidth
+        let startPrev = max(0, -shift)
+        let endPrev = min(rows, rows - shift)
+        let overlapRows = endPrev - startPrev
+        guard overlapRows > 0 else { return Double.greatestFiniteMagnitude }
+
+        var sum = 0
+        previous.samples.withUnsafeBufferPointer { prevBuf in
+            current.samples.withUnsafeBufferPointer { currBuf in
+                guard let p = prevBuf.baseAddress, let c = currBuf.baseAddress else { return }
+                for row in startPrev..<endPrev {
+                    let prevStart = row &* cols
+                    let currStart = (row + shift) &* cols
+                    for col in 0..<cols {
+                        let delta = Int(p[prevStart + col]) - Int(c[currStart + col])
+                        sum &+= delta >= 0 ? delta : -delta
+                    }
+                }
+            }
+        }
+        return Double(sum) / Double(overlapRows * cols)
     }
 
     // MARK: - Block differential matching
@@ -227,12 +497,14 @@ public enum LiveOverlayDiff {
     /// Matches `next` OCR blocks against `previous` tracked blocks.
     ///
     /// Blocks with identical normalized text are paired greedily by shortest
-    /// center-to-center distance, preferring already-translated previous blocks
-    /// when distances tie. Unmatched previous blocks are reported in
-    /// `removedIDs`, and unmatched new blocks are reported in `addedIndexes`.
+    /// distance between `previous` scroll-predicted center (`midY + estimatedScrollDy`)
+    /// and `next` center, preferring already-translated previous blocks when
+    /// distances tie. Unmatched previous blocks are reported in `removedIDs`,
+    /// and unmatched new blocks are reported in `addedIndexes`.
     public static func diff(
         previous: [TrackedBlock],
-        next: [OCRBlock]
+        next: [OCRBlock],
+        estimatedScrollDy: CGFloat = 0
     ) -> DiffResult {
         guard !next.isEmpty else {
             return DiffResult(
@@ -287,12 +559,15 @@ public enum LiveOverlayDiff {
             pairs.reserveCapacity(prevIndexes.count * nextIndexes.count)
             for prevIndex in prevIndexes {
                 let prev = previous[prevIndex]
-                let prevCenter = CGPoint(x: prev.rect.midX, y: prev.rect.midY)
+                let predictedCenter = CGPoint(
+                    x: prev.rect.midX,
+                    y: prev.rect.midY + estimatedScrollDy
+                )
                 let hasTranslation = !(prev.translation ?? "").isEmpty
                 for nextIndex in nextIndexes {
                     let nextRect = next[nextIndex].rect
                     let nextCenter = CGPoint(x: nextRect.midX, y: nextRect.midY)
-                    let distance = hypot(nextCenter.x - prevCenter.x, nextCenter.y - prevCenter.y)
+                    let distance = hypot(nextCenter.x - predictedCenter.x, nextCenter.y - predictedCenter.y)
                     pairs.append(CandidatePair(
                         prevIndex: prevIndex,
                         nextIndex: nextIndex,

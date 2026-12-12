@@ -38,6 +38,34 @@ struct LiveOverlayDiffTests {
         return PixelImage(width: width, height: height, pixels: pixels)
     }
 
+    /// Synthesizes a vertically structured document-like image scrolled by `scrollY` pixels.
+    private func syntheticDocumentImage(width: Int, height: Int, scrollY: Int) -> PixelImage {
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let docY = y + scrollY
+            let luma: UInt8
+            // Distinct non-periodic bands so vertical scroll shift is uniquely identifiable.
+            switch docY {
+            case 24..<56: luma = 35
+            case 92..<116: luma = 120
+            case 164..<212: luma = 50
+            case 260..<284: luma = 95
+            case 320..<372: luma = 25
+            default: luma = 244
+            }
+            for x in 0..<width {
+                let offset = (y * width + x) * 4
+                // Add horizontal variation (margins vs text column) so 2D grid correlation is exercised.
+                let value = (x >= 16 && x < width - 16) ? luma : 244
+                pixels[offset] = value
+                pixels[offset + 1] = value
+                pixels[offset + 2] = value
+                pixels[offset + 3] = 255
+            }
+        }
+        return PixelImage(width: width, height: height, pixels: pixels)
+    }
+
     private func ocrBlock(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat = 240, height: CGFloat = 24) -> OCRBlock {
         OCRBlock(lines: [
             OCRLine(text: text, rect: CGRect(x: x, y: y, width: width, height: height), confidence: 0.98)
@@ -52,6 +80,7 @@ struct LiveOverlayDiffTests {
         let first = LiveOverlayDiff.fingerprint(of: image)
         let second = LiveOverlayDiff.fingerprint(of: image)
 
+        #expect(first.rowProfile.count == first.gridHeight)
         #expect(LiveOverlayDiff.differenceRatio(between: first, and: second) == 0)
         #expect(!LiveOverlayDiff.hasMeaningfulChange(from: first, to: second))
     }
@@ -89,6 +118,59 @@ struct LiveOverlayDiffTests {
         #expect(LiveOverlayDiff.hasMeaningfulChange(from: small, to: large))
     }
 
+    // MARK: - Vertical scroll estimation
+
+    @Test("horizontal band correlation estimates downward and upward scroll offsets accurately")
+    func verticalScrollEstimation() {
+        let frame0 = LiveOverlayDiff.fingerprint(of: syntheticDocumentImage(width: 128, height: 256, scrollY: 0))
+        let frameDown = LiveOverlayDiff.fingerprint(of: syntheticDocumentImage(width: 128, height: 256, scrollY: 48))
+        let frameUp = LiveOverlayDiff.fingerprint(of: syntheticDocumentImage(width: 128, height: 256, scrollY: 16))
+
+        // Scrolling down by 48px shifts on-screen content upward by -48px (6 grid rows at 256/32 = 8px/row).
+        let downEstimate = LiveOverlayDiff.estimateVerticalScroll(from: frame0, to: frameDown)
+        #expect(downEstimate != nil)
+        #expect(abs((downEstimate?.dyPixels ?? 0) - (-48)) <= 8)
+        #expect((downEstimate?.confidence ?? 0) > 0.6)
+
+        // Scrolling back up from 48 to 16 shifts on-screen content downward by +32px.
+        let upEstimate = LiveOverlayDiff.estimateVerticalScroll(from: frameDown, to: frameUp)
+        #expect(upEstimate != nil)
+        #expect(abs((upEstimate?.dyPixels ?? 0) - 32) <= 8)
+        #expect((upEstimate?.confidence ?? 0) > 0.6)
+    }
+
+    @Test("uniform static frame produces no spurious scroll estimate")
+    func uniformFrameReturnsNilScrollEstimate() {
+        let a = LiveOverlayDiff.fingerprint(of: solidImage(width: 128, height: 256, luma: 240))
+        let b = LiveOverlayDiff.fingerprint(of: solidImage(width: 128, height: 256, luma: 240))
+        #expect(LiveOverlayDiff.estimateVerticalScroll(from: a, to: b) == nil)
+    }
+
+    // MARK: - Adaptive polling backoff
+
+    @Test("adaptive backoff ramps from fast scroll tracking to low-CPU idle ceiling and resets on activity")
+    func adaptiveBackoffSchedule() {
+        var backoff = LiveOverlayDiff.AdaptiveBackoff()
+        #expect(backoff.currentIntervalNanoseconds == 420_000_000)
+
+        backoff.recordUnchanged()
+        #expect(backoff.currentIntervalNanoseconds == 750_000_000)
+
+        backoff.recordUnchanged()
+        #expect(backoff.currentIntervalNanoseconds == 1_200_000_000)
+
+        backoff.recordUnchanged()
+        #expect(backoff.currentIntervalNanoseconds == 2_000_000_000)
+
+        // Stays clamped at 2.0s while idle.
+        backoff.recordUnchanged()
+        #expect(backoff.currentIntervalNanoseconds == 2_000_000_000)
+
+        // Activity snaps back immediately to 420ms.
+        backoff.resetForActivity()
+        #expect(backoff.currentIntervalNanoseconds == 420_000_000)
+    }
+
     // MARK: - Block differential matching
 
     @Test("scrolled blocks inherit translations while disappeared blocks are removed and new ones are queued")
@@ -122,7 +204,7 @@ struct LiveOverlayDiffTests {
             ocrBlock("Newly revealed section", x: 40, y: 220, width: 300, height: 24),
         ]
 
-        let result = LiveOverlayDiff.diff(previous: previous, next: next)
+        let result = LiveOverlayDiff.diff(previous: previous, next: next, estimatedScrollDy: -100)
 
         #expect(result.removedIDs == [10])
         #expect(result.addedIndexes == [2])
@@ -140,6 +222,62 @@ struct LiveOverlayDiffTests {
         #expect(result.matched[1].translation == "フッター注記")
         #expect(result.matched[1].delta == CGVector(dx: 0, dy: -100))
         #expect(result.matched[1].moved)
+    }
+
+    @Test("fast scroll with duplicate labels preserves exact block identity using estimatedScrollDy")
+    func fastScrollDuplicateLabelsWithEstimatedDy() {
+        // Four identical "Details" buttons spaced 100px apart.
+        let previous = [
+            LiveOverlayDiff.TrackedBlock(id: 1, text: "Details", rect: CGRect(x: 40, y: 100, width: 80, height: 20), translation: "詳細1"),
+            LiveOverlayDiff.TrackedBlock(id: 2, text: "Details", rect: CGRect(x: 40, y: 200, width: 80, height: 20), translation: "詳細2"),
+            LiveOverlayDiff.TrackedBlock(id: 3, text: "Details", rect: CGRect(x: 40, y: 300, width: 80, height: 20), translation: "詳細3"),
+            LiveOverlayDiff.TrackedBlock(id: 4, text: "Details", rect: CGRect(x: 40, y: 400, width: 80, height: 20), translation: "詳細4"),
+        ]
+
+        // Fast scroll down by 160px: button 1 scrolled off-screen; buttons 2, 3, 4 moved to y = 40, 140, 240.
+        let next = [
+            ocrBlock("Details", x: 40, y: 40, width: 80, height: 20),
+            ocrBlock("Details", x: 40, y: 140, width: 80, height: 20),
+            ocrBlock("Details", x: 40, y: 240, width: 80, height: 20),
+        ]
+
+        let result = LiveOverlayDiff.diff(previous: previous, next: next, estimatedScrollDy: -160)
+
+        #expect(result.removedIDs == [1])
+        #expect(result.addedIndexes.isEmpty)
+        #expect(result.indexesNeedingTranslation.isEmpty)
+        #expect(result.matched.map(\.previousID) == [2, 3, 4])
+        #expect(result.matched.map(\.translation) == ["詳細2", "詳細3", "詳細4"])
+    }
+
+    @Test("partial occlusion changing OCR text removes old block and queues visible text cleanly")
+    func partialOcclusionRequeuesChangedBlock() {
+        let previous = [
+            LiveOverlayDiff.TrackedBlock(
+                id: 20,
+                text: "Complete paragraph visible on screen",
+                rect: CGRect(x: 40, y: 120, width: 300, height: 24),
+                translation: "画面上に表示されている完全な段落"
+            ),
+            LiveOverlayDiff.TrackedBlock(
+                id: 21,
+                text: "Unoccluded sibling",
+                rect: CGRect(x: 40, y: 200, width: 220, height: 24),
+                translation: "隠れていない兄弟要素"
+            ),
+        ]
+
+        let next = [
+            ocrBlock("Complete paragraph", x: 40, y: 120, width: 160, height: 24),
+            ocrBlock("Unoccluded sibling", x: 40, y: 200, width: 220, height: 24),
+        ]
+
+        let result = LiveOverlayDiff.diff(previous: previous, next: next)
+        #expect(result.removedIDs == [20])
+        #expect(result.addedIndexes == [0])
+        #expect(result.indexesNeedingTranslation == [0])
+        #expect(result.matched.count == 1)
+        #expect(result.matched[0].previousID == 21)
     }
 
     @Test("matched block without translation yet remains in translation queue")

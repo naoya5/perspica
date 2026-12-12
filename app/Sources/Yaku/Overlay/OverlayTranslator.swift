@@ -24,7 +24,11 @@ final class OverlayTranslator {
     private let engine: EngineManager
     private let store: TranslationStore
 
-    private var workers: [Task<Void, Never>] = []
+    private var workers: [UUID: Task<Void, Never>] = [:]
+    /// Which `dedupKey` each worker is currently streaming from `llama-server`,
+    /// so off-screen blocks can cancel only their own stream without disturbing
+    /// still-visible blocks.
+    private var workerDedupKeys: [UUID: String] = [:]
     /// How many workers are between "started" and "ran out of blocks", so
     /// `extend` can top the run back up to three in flight.
     private var activeWorkers = 0
@@ -156,6 +160,126 @@ final class OverlayTranslator {
         spawnWorkers(token: generation)
     }
 
+    /// Cancels queued and in-flight translations for blocks that scrolled off
+    /// screen, freeing `llama-server` slots immediately while preserving
+    /// in-flight work for blocks that remain visible.
+    func cancelBlocks(ids: Set<Int>) {
+        guard !ids.isEmpty else { return }
+
+        // 1. Drop pending items from the unread portion of the queue.
+        if cursor < queue.count {
+            let before = queue.count
+            let head = Array(queue[..<cursor])
+            let tail = queue[cursor...].filter { !ids.contains($0.blockID) }
+            let dropped = before - (head.count + tail.count)
+            if dropped > 0 {
+                queue = head + tail
+                remaining = max(0, remaining - dropped)
+            }
+        }
+
+        // 2. Prune off-screen waiters from active in-flight streams and cancel
+        // any stream that no longer has a single visible waiter.
+        var cancelledStreams = 0
+        for (dedupKey, waiters) in inFlightWaiters {
+            let kept = waiters.filter { !ids.contains($0) }
+            let removedCount = waiters.count - kept.count
+            guard removedCount > 0 else { continue }
+            remaining = max(0, remaining - removedCount)
+            if kept.isEmpty {
+                inFlightWaiters.removeValue(forKey: dedupKey)
+                for (workerID, activeKey) in workerDedupKeys where activeKey == dedupKey {
+                    workers[workerID]?.cancel()
+                    workers.removeValue(forKey: workerID)
+                    workerDedupKeys.removeValue(forKey: workerID)
+                    activeWorkers = max(0, activeWorkers - 1)
+                    cancelledStreams += 1
+                }
+            } else {
+                inFlightWaiters[dedupKey] = kept
+            }
+        }
+
+        if cancelledStreams > 0 {
+            AppLog.write("overlay: cancelled \(cancelledStreams) off-screen translation stream(s)")
+        }
+        if isRunning && remaining == 0 && inFlightWaiters.isEmpty && cursor >= queue.count {
+            flushRecords()
+            isRunning = false
+        }
+    }
+
+    /// Reconciles the translation queue with a new live-follow frame: cancels
+    /// off-screen blocks, preserves still-visible in-flight streams, and
+    /// enqueues only newly appeared or untranslated blocks.
+    func reconcileLiveFrame(
+        allBlocks: [OCRBlock],
+        blockIDs: [Int],
+        removedIDs: [Int],
+        targetIndexes: [Int],
+        priorityOrder: [Int]? = nil
+    ) {
+        cancelBlocks(ids: Set(removedIDs))
+
+        guard !targetIndexes.isEmpty else {
+            if !isRunning {
+                onFinished?(true)
+            }
+            return
+        }
+
+        // Skip block IDs that are already queued or actively streaming.
+        var activeIDs = Set<Int>()
+        for waiters in inFlightWaiters.values {
+            activeIDs.formUnion(waiters)
+        }
+        if cursor < queue.count {
+            for item in queue[cursor...] {
+                activeIDs.insert(item.blockID)
+            }
+        }
+
+        let filteredTargets = targetIndexes.filter { index in
+            index < blockIDs.count && !activeIDs.contains(blockIDs[index])
+        }
+        guard !filteredTargets.isEmpty else {
+            if isRunning {
+                spawnWorkers(token: generation)
+            }
+            return
+        }
+
+        if isRunning && generation > 0 {
+            readingOrderTexts = allBlocks.map(\.text)
+            let baseOrder: [Int]
+            if let priorityOrder, priorityOrder.count == allBlocks.count {
+                baseOrder = priorityOrder
+            } else {
+                baseOrder = Array(allBlocks.indices)
+            }
+            let targetSet = Set(filteredTargets)
+            let ordered = baseOrder.filter { targetSet.contains($0) }
+            let added = ordered.map { index in
+                QueueItem(readingIndex: index, blockID: blockIDs[index], block: allBlocks[index])
+            }
+            let startOffset = queue.count
+            queue.append(contentsOf: added)
+            prepare(items: added)
+            prioritizeCacheHits(from: max(cursor, startOffset))
+            remaining += added.count
+            runTotal += added.count
+            AppLog.write("overlay: live frame enqueued \(added.count) new block(s)")
+            spawnWorkers(token: generation)
+        } else {
+            start(
+                blocks: allBlocks,
+                blockIDs: blockIDs,
+                targetIndexes: filteredTargets,
+                priorityOrder: priorityOrder
+            )
+        }
+    }
+
     /// Adds blocks to the run in progress: the tiled reading pass finds small
     /// text after the first blocks are already on the screen. The
     /// language, form and model of the run are kept, and `onFinished` waits for
@@ -207,11 +331,12 @@ final class OverlayTranslator {
         let wanted = min(Self.maximumConcurrent, queue.count - cursor)
         guard wanted > activeWorkers else { return }
         for _ in 0..<(wanted - activeWorkers) {
+            let workerID = UUID()
             activeWorkers += 1
             let task = Task { [weak self] in
                 guard let self else { return }
-                defer { self.workerStopped(token: token) }
-                while true {
+                defer { self.workerStopped(workerID: workerID, token: token) }
+                while !Task.isCancelled {
                     guard token == self.generation else { return }
                     let queueIndex = self.cursor
                     guard queueIndex < self.queue.count else { return }
@@ -234,7 +359,7 @@ final class OverlayTranslator {
                         case .empty, .failed:
                             break
                         }
-                        guard token == self.generation else { return }
+                        guard !Task.isCancelled, token == self.generation else { return }
                         self.markFinished(count: 1, token: token)
                         continue
                     }
@@ -248,6 +373,7 @@ final class OverlayTranslator {
                     }
 
                     self.inFlightWaiters[prep.dedupKey] = [item.blockID]
+                    self.workerDedupKeys[workerID] = prep.dedupKey
                     let result = await self.translate(
                         block: item.block,
                         index: item.blockID,
@@ -258,15 +384,19 @@ final class OverlayTranslator {
                         glossary: prep.glossary,
                         cacheKey: prep.cacheKey
                     )
-                    guard token == self.generation else { return }
+                    self.workerDedupKeys.removeValue(forKey: workerID)
+                    guard !Task.isCancelled, token == self.generation else { return }
 
                     self.runResults[prep.dedupKey] = result
-                    let waiters = self.inFlightWaiters.removeValue(forKey: prep.dedupKey) ?? [item.blockID]
+                    guard let waiters = self.inFlightWaiters.removeValue(forKey: prep.dedupKey),
+                          !waiters.isEmpty else {
+                        continue
+                    }
 
                     switch result {
                     case .translated(let text):
                         for waiterIndex in waiters {
-                            guard token == self.generation else { return }
+                            guard !Task.isCancelled, token == self.generation else { return }
                             await self.onTranslation?(waiterIndex, text)
                         }
                     case .skipped:
@@ -277,11 +407,11 @@ final class OverlayTranslator {
                     case .empty, .failed:
                         break
                     }
-                    guard token == self.generation else { return }
+                    guard !Task.isCancelled, token == self.generation else { return }
                     self.markFinished(count: waiters.count, token: token)
                 }
             }
-            workers.append(task)
+            workers[workerID] = task
         }
     }
 
@@ -301,9 +431,12 @@ final class OverlayTranslator {
 
     /// A worker that ran out of blocks (or was superseded) is no longer one of
     /// the three that may be in flight.
-    private func workerStopped(token: Int) {
+    private func workerStopped(workerID: UUID, token: Int) {
+        workerDedupKeys.removeValue(forKey: workerID)
         guard token == generation else { return }
-        activeWorkers = max(0, activeWorkers - 1)
+        if workers.removeValue(forKey: workerID) != nil {
+            activeWorkers = max(0, activeWorkers - 1)
+        }
     }
 
     /// Stops every in-flight request (their connections close, which makes
@@ -312,8 +445,9 @@ final class OverlayTranslator {
         flushRecords()
         guard isRunning || !workers.isEmpty else { return }
         generation += 1
-        for task in workers { task.cancel() }
-        workers = []
+        for task in workers.values { task.cancel() }
+        workers = [:]
+        workerDedupKeys = [:]
         activeWorkers = 0
         queue = []
         readingOrderTexts = []

@@ -37,10 +37,7 @@ final class OverlayController {
     private var livePollTask: Task<Void, Never>?
     private var liveDebounceTask: Task<Void, Never>?
     private var isLiveRefreshInFlight = false
-
-    private static let liveScrollDebounceNanoseconds: UInt64 = 650_000_000
-    private static let liveActivityDebounceNanoseconds: UInt64 = 750_000_000
-    private static let livePollIntervalNanoseconds: UInt64 = 900_000_000
+    private var liveBackoff = LiveOverlayDiff.AdaptiveBackoff()
     /// The toast's 1.2-second wait. A new toast replaces it, so a second copy
     /// keeps 「コピーしました」 up for its own 1.2 seconds.
     private var toastTask: Task<Void, Never>?
@@ -691,6 +688,7 @@ final class OverlayController {
             },
             toggleLiveFollow: { [weak self] in self?.toggleLiveFollow() },
             toggleLivePause: { [weak self] in self?.toggleLivePause() },
+            forceLiveRefresh: { [weak self] in self?.forceLiveRefresh() },
             openSettings: { ScreenRecordingPermission.openSettings() },
             openModels: { [weak self] in
                 self?.finish(reason: "open models")
@@ -788,8 +786,8 @@ final class OverlayController {
                     self?.handleScreenChange(
                         reason: event.type == .scrollWheel ? "scroll" : "screen changed",
                         debounceNanoseconds: event.type == .scrollWheel
-                            ? Self.liveScrollDebounceNanoseconds
-                            : Self.liveActivityDebounceNanoseconds
+                            ? LiveOverlayDiff.AdaptiveBackoff.scrollDebounceNanoseconds
+                            : LiveOverlayDiff.AdaptiveBackoff.activityDebounceNanoseconds
                     )
                 }
             }
@@ -802,8 +800,8 @@ final class OverlayController {
                 self?.handleScreenChange(
                     reason: event.type == .scrollWheel ? "scroll" : "screen changed",
                     debounceNanoseconds: event.type == .scrollWheel
-                        ? Self.liveScrollDebounceNanoseconds
-                        : Self.liveActivityDebounceNanoseconds
+                        ? LiveOverlayDiff.AdaptiveBackoff.scrollDebounceNanoseconds
+                        : LiveOverlayDiff.AdaptiveBackoff.activityDebounceNanoseconds
                 )
             }
             return event
@@ -822,7 +820,7 @@ final class OverlayController {
                     guard activated?.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
                     self?.handleScreenChange(
                         reason: "front app changed",
-                        debounceNanoseconds: Self.liveActivityDebounceNanoseconds
+                        debounceNanoseconds: LiveOverlayDiff.AdaptiveBackoff.activityDebounceNanoseconds
                     )
                 }
             }
@@ -869,6 +867,18 @@ final class OverlayController {
                 toggleLiveFollow()
                 return true
             }
+        case 49: // Space
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+            if modifiers.isEmpty && model.isLiveFollowEnabled {
+                toggleLivePause()
+                return true
+            }
+        case 15: // R
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+            if modifiers.isEmpty && model.isLiveFollowEnabled {
+                forceLiveRefresh()
+                return true
+            }
         default:
             break
         }
@@ -911,11 +921,12 @@ final class OverlayController {
         } else {
             dismissTask?.cancel()
             dismissTask = nil
+            liveBackoff.resetForActivity()
             model.isLiveFollowEnabled = true
             model.isLivePaused = false
             updateHitRects()
             startLivePollingLoop()
-            scheduleLiveRefresh(reason: "enabled", debounceNanoseconds: 250_000_000)
+            scheduleLiveRefresh(reason: "enabled", debounceNanoseconds: 220_000_000)
             AppLog.write("overlay: live follow started")
             toast("ライブ追従を開始しました")
         }
@@ -930,8 +941,22 @@ final class OverlayController {
             model.isLiveUpdating = false
             AppLog.write("overlay: live follow paused")
         } else {
+            liveBackoff.resetForActivity()
             AppLog.write("overlay: live follow resumed")
-            scheduleLiveRefresh(reason: "resumed", debounceNanoseconds: 250_000_000)
+            scheduleLiveRefresh(reason: "resumed", debounceNanoseconds: 220_000_000)
+        }
+    }
+
+    private func forceLiveRefresh() {
+        guard isActive, model.isLiveFollowEnabled, activeCaptureRect != nil else { return }
+        if model.isLivePaused {
+            model.isLivePaused = false
+        }
+        liveBackoff.resetForActivity()
+        liveDebounceTask?.cancel()
+        liveDebounceTask = nil
+        Task { [weak self] in
+            await self?.performLiveRefresh(trigger: "manual", force: true)
         }
     }
 
@@ -939,17 +964,19 @@ final class OverlayController {
         livePollTask?.cancel()
         livePollTask = Task { [weak self] in
             while !Task.isCancelled {
+                guard let self else { return }
+                let delay = self.liveBackoff.currentIntervalNanoseconds
                 do {
-                    try await Task.sleep(nanoseconds: Self.livePollIntervalNanoseconds)
+                    try await Task.sleep(nanoseconds: delay)
                 } catch {
                     return
                 }
-                guard let self, self.isActive, self.model.isLiveFollowEnabled else { return }
+                guard self.isActive, self.model.isLiveFollowEnabled else { return }
                 guard !self.model.isLivePaused,
                       !self.isLiveRefreshInFlight,
                       self.liveDebounceTask == nil,
                       self.readingComplete else { continue }
-                await self.performLiveRefresh(trigger: "poll")
+                await self.performLiveRefresh(trigger: "poll", force: false)
             }
         }
     }
@@ -960,10 +987,12 @@ final class OverlayController {
         liveDebounceTask?.cancel()
         liveDebounceTask = nil
         isLiveRefreshInFlight = false
+        liveBackoff.resetForActivity()
     }
 
     private func scheduleLiveRefresh(reason: String, debounceNanoseconds: UInt64) {
         guard isActive, model.isLiveFollowEnabled, !model.isLivePaused else { return }
+        liveBackoff.resetForActivity()
         liveDebounceTask?.cancel()
         liveDebounceTask = Task { [weak self] in
             do {
@@ -974,11 +1003,11 @@ final class OverlayController {
             guard let self else { return }
             self.liveDebounceTask = nil
             guard self.isActive, self.model.isLiveFollowEnabled, !self.model.isLivePaused else { return }
-            await self.performLiveRefresh(trigger: reason)
+            await self.performLiveRefresh(trigger: reason, force: false)
         }
     }
 
-    private func performLiveRefresh(trigger: String) async {
+    private func performLiveRefresh(trigger: String, force: Bool) async {
         guard isActive,
               model.isLiveFollowEnabled,
               !model.isLivePaused,
@@ -1000,12 +1029,23 @@ final class OverlayController {
                   !model.isLivePaused else { return }
 
             let image = capture.image
+            let previousFingerprint = lastFrameFingerprint
             guard let pixels = try await Self.background({ PixelImage(cgImage: image) }) else { return }
             let fingerprint = try await Self.background {
                 LiveOverlayDiff.fingerprint(of: pixels)
             }
-            guard LiveOverlayDiff.hasMeaningfulChange(from: lastFrameFingerprint, to: fingerprint) else {
+            if !force, !LiveOverlayDiff.hasMeaningfulChange(from: previousFingerprint, to: fingerprint) {
+                liveBackoff.recordUnchanged()
                 return
+            }
+            liveBackoff.resetForActivity()
+            let scrollEstimate: LiveOverlayDiff.VerticalScrollEstimate?
+            if let previousFingerprint {
+                scrollEstimate = try await Self.background {
+                    LiveOverlayDiff.estimateVerticalScroll(from: previousFingerprint, to: fingerprint)
+                }
+            } else {
+                scrollEstimate = nil
             }
             lastFrameFingerprint = fingerprint
             model.isLiveUpdating = true
@@ -1065,7 +1105,12 @@ final class OverlayController {
                     translation: block.translation
                 )
             }
-            let diff = LiveOverlayDiff.diff(previous: tracked, next: nextOCRBlocks)
+            let estimatedScrollDy = scrollEstimate?.dyPixels ?? 0
+            let diff = LiveOverlayDiff.diff(
+                previous: tracked,
+                next: nextOCRBlocks,
+                estimatedScrollDy: estimatedScrollDy
+            )
             let matchedByIndex = diff.matchedByNextIndex
 
             let measured = nextOCRBlocks.map {
@@ -1147,19 +1192,21 @@ final class OverlayController {
                 await apply(item.translation, toBlockID: item.id)
             }
 
-            if diff.indexesNeedingTranslation.isEmpty {
-                translator.cancel(notify: false)
-            } else if translationAllowed {
+            if translationAllowed {
                 let priorityOrder = OverlayReadingOrder.prioritizedIndexes(for: nextOCRBlocks)
-                translator.start(
-                    blocks: nextOCRBlocks,
+                translator.reconcileLiveFrame(
+                    allBlocks: nextOCRBlocks,
                     blockIDs: blockIDs,
+                    removedIDs: diff.removedIDs,
                     targetIndexes: diff.indexesNeedingTranslation,
                     priorityOrder: priorityOrder
                 )
+            } else if !diff.removedIDs.isEmpty {
+                translator.cancelBlocks(ids: Set(diff.removedIDs))
             }
 
-            AppLog.write("overlay: live refresh (\(trigger)) matched=\(diff.matched.count) "
+            let dyLog = scrollEstimate.map { String(format: "%.0fpx", $0.dyPixels) } ?? "0px"
+            AppLog.write("overlay: live refresh (\(trigger)) dy=\(dyLog) matched=\(diff.matched.count) "
                 + "added=\(diff.addedIndexes.count) removed=\(diff.removedIDs.count) "
                 + "queued=\(diff.indexesNeedingTranslation.count)")
         } catch {
