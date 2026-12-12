@@ -25,6 +25,9 @@ public enum LiveOverlayDiff {
     /// Default minimum fraction of changed grid cells (1.5%) required to
     /// trigger OCR on a new live frame.
     public static let defaultChangeThreshold: Double = 0.015
+    /// Minimum fraction of changed grid cells (45%) with no vertical scroll
+    /// correlation that indicates an abrupt scene cut (tab/app/page switch).
+    public static let defaultSceneCutThreshold: Double = 0.45
 
     /// Compact luminance fingerprint and horizontal band profile of a captured frame.
     public struct FrameFingerprint: Sendable, Equatable {
@@ -86,8 +89,10 @@ public enum LiveOverlayDiff {
     public struct AdaptiveBackoff: Sendable, Equatable {
         /// Debounce delay after a scroll event (380 ms).
         public static let scrollDebounceNanoseconds: UInt64 = 380_000_000
-        /// Debounce delay after a drag or app switch (450 ms).
+        /// Debounce delay after a drag gesture (450 ms).
         public static let activityDebounceNanoseconds: UInt64 = 450_000_000
+        /// Snappier debounce after an application switch so stale overlays clear quickly (250 ms).
+        public static let appSwitchDebounceNanoseconds: UInt64 = 250_000_000
 
         /// Progressive polling intervals by consecutive unchanged frame count:
         /// 420 ms -> 750 ms -> 1.2 s -> 2.0 s.
@@ -345,6 +350,20 @@ public enum LiveOverlayDiff {
         return differenceRatio(between: previous, and: current, pixelTolerance: pixelTolerance) >= threshold
     }
 
+    /// Returns true when the frame changed abruptly without vertical scroll
+    /// correlation (e.g. tab switch, page navigation, or app switch), allowing
+    /// the controller to clear stale translations before Vision OCR finishes.
+    public static func isSceneCut(
+        from previous: FrameFingerprint?,
+        to current: FrameFingerprint,
+        scrollEstimate: VerticalScrollEstimate?,
+        threshold: Double = defaultSceneCutThreshold,
+        pixelTolerance: UInt8 = defaultPixelTolerance
+    ) -> Bool {
+        guard let previous, scrollEstimate == nil else { return false }
+        return differenceRatio(between: previous, and: current, pixelTolerance: pixelTolerance) >= threshold
+    }
+
     // MARK: - Vertical scroll estimation
 
     /// Estimates vertical scroll displacement (`dyPixels`) between two frames
@@ -384,29 +403,41 @@ public enum LiveOverlayDiff {
 
         let zero2DMAD = gridRowShiftMAD(previous: previous, current: current, shift: 0)
 
-        // Stage 1: Score all candidate shifts with the 1D horizontal band profile.
-        var bestCandidates: [(shift: Int, profileMAD: Double)] = []
-        bestCandidates.reserveCapacity(4)
+        // Stage 1: Track top 4 candidate shifts in stack scalars (zero heap allocations).
+        var c0Shift = 0, c1Shift = 0, c2Shift = 0, c3Shift = 0
+        var c0MAD = Double.greatestFiniteMagnitude
+        var c1MAD = Double.greatestFiniteMagnitude
+        var c2MAD = Double.greatestFiniteMagnitude
+        var c3MAD = Double.greatestFiniteMagnitude
 
         for shift in -maxShift...maxShift where shift != 0 {
             let mad = profileShiftMAD(previous.rowProfile, current.rowProfile, shift: shift)
-            if bestCandidates.count < 4 {
-                bestCandidates.append((shift, mad))
-                bestCandidates.sort { $0.profileMAD < $1.profileMAD }
-            } else if mad < bestCandidates[3].profileMAD {
-                bestCandidates[3] = (shift, mad)
-                bestCandidates.sort { $0.profileMAD < $1.profileMAD }
+            if mad < c0MAD {
+                c3MAD = c2MAD; c3Shift = c2Shift
+                c2MAD = c1MAD; c2Shift = c1Shift
+                c1MAD = c0MAD; c1Shift = c0Shift
+                c0MAD = mad; c0Shift = shift
+            } else if mad < c1MAD {
+                c3MAD = c2MAD; c3Shift = c2Shift
+                c2MAD = c1MAD; c2Shift = c1Shift
+                c1MAD = mad; c1Shift = shift
+            } else if mad < c2MAD {
+                c3MAD = c2MAD; c3Shift = c2Shift
+                c2MAD = mad; c2Shift = shift
+            } else if mad < c3MAD {
+                c3MAD = mad; c3Shift = shift
             }
         }
 
         // Stage 2: Verify the top 1D candidates against the full 2D luminance grid.
         var bestShift = 0
         var best2DMAD = Double.greatestFiniteMagnitude
-        for candidate in bestCandidates {
-            let mad2D = gridRowShiftMAD(previous: previous, current: current, shift: candidate.shift)
+        let topShifts = (c0Shift, c1Shift, c2Shift, c3Shift)
+        for candidateShift in [topShifts.0, topShifts.1, topShifts.2, topShifts.3] where candidateShift != 0 {
+            let mad2D = gridRowShiftMAD(previous: previous, current: current, shift: candidateShift)
             if mad2D < best2DMAD {
                 best2DMAD = mad2D
-                bestShift = candidate.shift
+                bestShift = candidateShift
             }
         }
 

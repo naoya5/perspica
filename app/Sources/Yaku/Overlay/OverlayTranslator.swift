@@ -166,16 +166,21 @@ final class OverlayTranslator {
     func cancelBlocks(ids: Set<Int>) {
         guard !ids.isEmpty else { return }
 
-        // 1. Drop pending items from the unread portion of the queue.
-        if cursor < queue.count {
+        // 1. Compact consumed queue entries and drop pending off-screen items.
+        if cursor > 0 {
+            queue.removeFirst(min(cursor, queue.count))
+            cursor = 0
+        }
+        if !queue.isEmpty {
             let before = queue.count
-            let head = Array(queue[..<cursor])
-            let tail = queue[cursor...].filter { !ids.contains($0.blockID) }
-            let dropped = before - (head.count + tail.count)
+            queue.removeAll { ids.contains($0.blockID) }
+            let dropped = before - queue.count
             if dropped > 0 {
-                queue = head + tail
                 remaining = max(0, remaining - dropped)
             }
+        }
+        for id in ids {
+            prepared.removeValue(forKey: id)
         }
 
         // 2. Prune off-screen waiters from active in-flight streams and cancel
@@ -250,6 +255,13 @@ final class OverlayTranslator {
         }
 
         if isRunning && generation > 0 {
+            if cursor > 0 {
+                queue.removeFirst(min(cursor, queue.count))
+                cursor = 0
+            }
+            if runResults.count > 256 {
+                runResults.removeAll(keepingCapacity: true)
+            }
             readingOrderTexts = allBlocks.map(\.text)
             let baseOrder: [Int]
             if let priorityOrder, priorityOrder.count == allBlocks.count {

@@ -103,6 +103,7 @@ struct OverlayRootView: View {
                         showSource: showsSource,
                         displayFrame: displayFrame,
                         reduceMotion: reduceMotion,
+                        interactiveCard: !model.isLiveFollowEnabled || model.isLivePaused,
                         onCopy: { actions.copyBlock(block.id) }
                     )
                     .focusable()
@@ -517,6 +518,7 @@ private struct OverlayBlockView: View {
     let showSource: Bool
     let displayFrame: CGRect
     let reduceMotion: Bool
+    let interactiveCard: Bool
     let onCopy: () -> Void
 
     @State private var visible = false
@@ -563,7 +565,7 @@ private struct OverlayBlockView: View {
                 .padding(.vertical, 1)
                 .background(block.background.color, in: .rect(cornerRadius: 4, style: .continuous))
                 .overlay {
-                    if isHovered || isPeekingSource {
+                    if interactiveCard && (isHovered || isPeekingSource) {
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
                             .strokeBorder(
                                 (isPeekingSource ? Color.accentColor : Color.primary).opacity(hairlineOpacity),
@@ -573,10 +575,11 @@ private struct OverlayBlockView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    guard interactiveCard else { return }
                     triggerCopy()
                 }
 
-            if isHovered || isPeekingSource {
+            if interactiveCard && (isHovered || isPeekingSource) {
                 hoverQuickActions
                     .offset(x: -Design.Space.xs, y: -12)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.94)))

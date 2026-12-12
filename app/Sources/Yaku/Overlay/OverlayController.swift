@@ -36,7 +36,12 @@ final class OverlayController {
     private var lastFrameFingerprint: LiveOverlayDiff.FrameFingerprint?
     private var livePollTask: Task<Void, Never>?
     private var liveDebounceTask: Task<Void, Never>?
+    private var activeLiveRefreshTask: Task<Void, Never>?
     private var isLiveRefreshInFlight = false
+    /// Coalesced follow-up refresh requested while a previous refresh was in flight,
+    /// ensuring rapid continuous scrolling never drops the final resting frame.
+    private var pendingLiveRefreshTrigger: String?
+    private var pendingLiveRefreshForce = false
     private var liveBackoff = LiveOverlayDiff.AdaptiveBackoff()
     /// The toast's 1.2-second wait. A new toast replaces it, so a second copy
     /// keeps 「コピーしました」 up for its own 1.2 seconds.
@@ -808,6 +813,30 @@ final class OverlayController {
         }
         if let localChanges { monitors.append(localChanges) }
 
+        // Dynamic pass-through in live-follow mode: let scrolls and clicks go
+        // straight through translated blocks to the underlying app, while keeping
+        // the top live capsule and bottom control band instantly interactive.
+        let globalMove = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged],
+            handler: { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.updateMousePassThrough()
+                }
+            }
+        )
+        if let globalMove { monitors.append(globalMove) }
+
+        let localMove = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged],
+            handler: { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.updateMousePassThrough()
+                }
+                return event
+            }
+        )
+        if let localMove { monitors.append(localMove) }
+
         let observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -820,7 +849,7 @@ final class OverlayController {
                     guard activated?.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
                     self?.handleScreenChange(
                         reason: "front app changed",
-                        debounceNanoseconds: LiveOverlayDiff.AdaptiveBackoff.activityDebounceNanoseconds
+                        debounceNanoseconds: LiveOverlayDiff.AdaptiveBackoff.appSwitchDebounceNanoseconds
                     )
                 }
             }
@@ -836,7 +865,7 @@ final class OverlayController {
         )
         if let keys { monitors.append(keys) }
 
-        let flags = NSEvent.addLocalMonitorForEvents(
+        let localFlags = NSEvent.addLocalMonitorForEvents(
             matching: .flagsChanged,
             handler: { [weak self] event in
                 MainActor.assumeIsolated {
@@ -845,7 +874,19 @@ final class OverlayController {
                 return event
             }
         )
-        if let flags { monitors.append(flags) }
+        if let localFlags { monitors.append(localFlags) }
+
+        // Global Option-hold monitor so source peek works even while the user
+        // is interacting with a browser or PDF reader underneath the overlay.
+        let globalFlags = NSEvent.addGlobalMonitorForEvents(
+            matching: .flagsChanged,
+            handler: { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.model.optionDown = event.modifierFlags.contains(.option)
+                }
+            }
+        )
+        if let globalFlags { monitors.append(globalFlags) }
     }
 
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -863,19 +904,19 @@ final class OverlayController {
             }
         case 37: // L
             let modifiers = event.modifierFlags.intersection([.command, .control, .option])
-            if modifiers.isEmpty && model.canUseLiveFollow {
+            if !event.isARepeat && modifiers.isEmpty && model.canUseLiveFollow {
                 toggleLiveFollow()
                 return true
             }
         case 49: // Space
             let modifiers = event.modifierFlags.intersection([.command, .control, .option])
-            if modifiers.isEmpty && model.isLiveFollowEnabled {
+            if !event.isARepeat && modifiers.isEmpty && model.isLiveFollowEnabled {
                 toggleLivePause()
                 return true
             }
         case 15: // R
             let modifiers = event.modifierFlags.intersection([.command, .control, .option])
-            if modifiers.isEmpty && model.isLiveFollowEnabled {
+            if !event.isARepeat && modifiers.isEmpty && model.isLiveFollowEnabled {
                 forceLiveRefresh()
                 return true
             }
@@ -938,10 +979,14 @@ final class OverlayController {
         if model.isLivePaused {
             liveDebounceTask?.cancel()
             liveDebounceTask = nil
+            pendingLiveRefreshTrigger = nil
+            pendingLiveRefreshForce = false
             model.isLiveUpdating = false
+            updateMousePassThrough()
             AppLog.write("overlay: live follow paused")
         } else {
             liveBackoff.resetForActivity()
+            updateMousePassThrough()
             AppLog.write("overlay: live follow resumed")
             scheduleLiveRefresh(reason: "resumed", debounceNanoseconds: 220_000_000)
         }
@@ -951,11 +996,18 @@ final class OverlayController {
         guard isActive, model.isLiveFollowEnabled, activeCaptureRect != nil else { return }
         if model.isLivePaused {
             model.isLivePaused = false
+            updateMousePassThrough()
         }
         liveBackoff.resetForActivity()
         liveDebounceTask?.cancel()
         liveDebounceTask = nil
-        Task { [weak self] in
+        if isLiveRefreshInFlight {
+            pendingLiveRefreshTrigger = "manual"
+            pendingLiveRefreshForce = true
+            return
+        }
+        activeLiveRefreshTask?.cancel()
+        activeLiveRefreshTask = Task { [weak self] in
             await self?.performLiveRefresh(trigger: "manual", force: true)
         }
     }
@@ -986,6 +1038,10 @@ final class OverlayController {
         livePollTask = nil
         liveDebounceTask?.cancel()
         liveDebounceTask = nil
+        activeLiveRefreshTask?.cancel()
+        activeLiveRefreshTask = nil
+        pendingLiveRefreshTrigger = nil
+        pendingLiveRefreshForce = false
         isLiveRefreshInFlight = false
         liveBackoff.resetForActivity()
     }
@@ -1011,13 +1067,27 @@ final class OverlayController {
         guard isActive,
               model.isLiveFollowEnabled,
               !model.isLivePaused,
-              !isLiveRefreshInFlight,
               let rect = activeCaptureRect else { return }
+        if isLiveRefreshInFlight {
+            pendingLiveRefreshTrigger = trigger
+            pendingLiveRefreshForce = pendingLiveRefreshForce || force
+            return
+        }
         let generation = captureGeneration
         isLiveRefreshInFlight = true
         defer {
             isLiveRefreshInFlight = false
             model.isLiveUpdating = false
+            if let queuedTrigger = pendingLiveRefreshTrigger {
+                let queuedForce = pendingLiveRefreshForce
+                pendingLiveRefreshTrigger = nil
+                pendingLiveRefreshForce = false
+                if isActive, model.isLiveFollowEnabled, !model.isLivePaused, generation == captureGeneration {
+                    activeLiveRefreshTask = Task { [weak self] in
+                        await self?.performLiveRefresh(trigger: queuedTrigger, force: queuedForce)
+                    }
+                }
+            }
         }
 
         do {
@@ -1027,6 +1097,10 @@ final class OverlayController {
                   isActive,
                   model.isLiveFollowEnabled,
                   !model.isLivePaused else { return }
+
+            if let window, window.frame != capture.screen.frame {
+                window.setFrame(capture.screen.frame, display: true)
+            }
 
             let image = capture.image
             let previousFingerprint = lastFrameFingerprint
@@ -1049,6 +1123,20 @@ final class OverlayController {
             }
             lastFrameFingerprint = fingerprint
             model.isLiveUpdating = true
+
+            // Clear stale translations immediately on an abrupt tab/app/page switch
+            // instead of leaving ghost overlays while Vision OCR runs.
+            if LiveOverlayDiff.isSceneCut(
+                from: previousFingerprint,
+                to: fingerprint,
+                scrollEstimate: scrollEstimate
+            ) && !model.blocks.isEmpty {
+                translator.cancel(notify: false)
+                model.blocks = []
+                retryBlocks = []
+                updateHitRects()
+                AppLog.write("overlay: live scene cut cleared stale blocks (\(trigger))")
+            }
 
             let language = AppSettings.shared.overlayLanguage
             let wholePass = try await ScreenOCR.wholeLines(in: image, language: language)
@@ -1119,11 +1207,22 @@ final class OverlayController {
             let sortedHeights = measured.map(\.pixels).sorted()
             let medianLineHeight = sortedHeights.isEmpty ? 0 : sortedHeights[sortedHeights.count / 2]
             let ringWidth = max(OverlayBackground.ringWidth, OverlayBackground.ringWidth * capture.scale)
-            let appearances = try await Self.background {
-                nextOCRBlocks.enumerated().map { index, block in
-                    Self.appearance(block, pixels: pixels, lineHeight: measured[index].pixels,
-                                    medianLineHeight: medianLineHeight, ringWidth: ringWidth)
-                }
+            // Only sample background/ink appearance for newly appeared blocks;
+            // matched scrolled blocks inherit their already-measured styling in O(1).
+            let addedIndexList = diff.addedIndexes
+            let addedAppearances = try await Self.background {
+                Dictionary(uniqueKeysWithValues: addedIndexList.map { index in
+                    (
+                        index,
+                        Self.appearance(
+                            nextOCRBlocks[index],
+                            pixels: pixels,
+                            lineHeight: measured[index].pixels,
+                            medianLineHeight: medianLineHeight,
+                            ringWidth: ringWidth
+                        )
+                    )
+                })
             }
             guard !Task.isCancelled,
                   generation == captureGeneration,
@@ -1134,21 +1233,29 @@ final class OverlayController {
             rebuilt.reserveCapacity(nextOCRBlocks.count)
             var blockIDs: [Int] = []
             blockIDs.reserveCapacity(nextOCRBlocks.count)
-            var blocksNeedingRelayout: [(id: Int, translation: String)] = []
+            var relayoutIDs = Set<Int>()
+            var previousWidenByID: [Int: CGFloat?] = [:]
+            previousWidenByID.reserveCapacity(diff.matched.count)
 
             for (index, block) in nextOCRBlocks.enumerated() {
                 if let match = matchedByIndex[index], let previous = previousByID[match.previousID] {
+                    let reusedAppearance = Appearance(
+                        background: previous.background,
+                        textColor: previous.textColor,
+                        isBold: previous.isBold
+                    )
                     var updated = overlayBlock(
                         block,
                         id: previous.id,
                         capture: capture,
-                        appearance: appearances[index],
+                        appearance: reusedAppearance,
                         windowOffset: windowOffset,
                         medianLineHeight: medianLineHeight,
                         lineHeightPixels: measured[index].pixels,
                         lineHeightSource: measured[index].source,
                         origin: "live-matched"
                     )
+                    previousWidenByID[previous.id] = previous.widenTo
                     if let existingTranslation = match.translation, !existingTranslation.isEmpty {
                         updated.translation = existingTranslation
                         let sameMetrics = abs(updated.frame.width - previous.frame.width) < 1
@@ -1158,18 +1265,23 @@ final class OverlayController {
                         if sameMetrics, let existingLayout = previous.layout {
                             updated.layout = existingLayout
                         } else {
-                            blocksNeedingRelayout.append((id: updated.id, translation: existingTranslation))
+                            relayoutIDs.insert(updated.id)
                         }
                     }
                     rebuilt.append(updated)
                     blockIDs.append(updated.id)
                 } else {
                     let newID = allocateBlockID()
+                    let appearance = addedAppearances[index] ?? Appearance(
+                        background: .white,
+                        textColor: .black,
+                        isBold: false
+                    )
                     let fresh = overlayBlock(
                         block,
                         id: newID,
                         capture: capture,
-                        appearance: appearances[index],
+                        appearance: appearance,
                         windowOffset: windowOffset,
                         medianLineHeight: medianLineHeight,
                         lineHeightPixels: measured[index].pixels,
@@ -1185,11 +1297,18 @@ final class OverlayController {
             model.phase = .showing
             retryBlocks = nextOCRBlocks
             updateWidenLimits()
+            for block in model.blocks where block.hasTranslation {
+                if let oldWiden = previousWidenByID[block.id], oldWiden != block.widenTo {
+                    relayoutIDs.insert(block.id)
+                }
+            }
             updateHitRects()
 
-            for item in blocksNeedingRelayout {
+            for block in model.blocks where relayoutIDs.contains(block.id) {
                 guard !Task.isCancelled, generation == captureGeneration, isActive else { return }
-                await apply(item.translation, toBlockID: item.id)
+                if let translation = block.translation, !translation.isEmpty {
+                    await apply(translation, toBlockID: block.id)
+                }
             }
 
             if translationAllowed {
@@ -1352,15 +1471,40 @@ final class OverlayController {
                 model.blocks[index].resolvedFrame = nil
             }
         }
+        var controls: [CGRect] = []
         if model.windowHeight > 0 {
             let windowSize = CGSize(width: model.windowWidth, height: model.windowHeight)
-            let band = OverlayModel.bandRect(windowSize: windowSize)
-            rects.append(band.insetBy(dx: -8, dy: -8))
+            let band = OverlayModel.bandRect(windowSize: windowSize).insetBy(dx: -10, dy: -10)
+            rects.append(band)
+            controls.append(band)
             if model.isLiveFollowEnabled {
-                let badge = OverlayModel.liveBadgeRect(windowSize: windowSize)
-                rects.append(badge.insetBy(dx: -6, dy: -6))
+                let badge = OverlayModel.liveBadgeRect(windowSize: windowSize).insetBy(dx: -10, dy: -10)
+                rects.append(badge)
+                controls.append(badge)
             }
         }
         model.hitRects = rects
+        model.controlHitRects = controls
+        updateMousePassThrough()
+    }
+
+    /// Toggles `window.ignoresMouseEvents` dynamically during active live-follow
+    /// mode so scroll-wheel events and clicks over translated text pass natively
+    /// through WindowServer to the underlying app, while hovering the top live
+    /// capsule or bottom control band makes them immediately interactive.
+    private func updateMousePassThrough(atScreenPoint point: CGPoint = NSEvent.mouseLocation) {
+        guard let window else { return }
+        guard model.isLiveFollowEnabled && !model.isLivePaused && model.phase == .showing else {
+            if window.ignoresMouseEvents {
+                window.ignoresMouseEvents = false
+            }
+            return
+        }
+        let local = window.convertPoint(fromScreen: point)
+        let overControl = model.controlHitRects.contains(where: { $0.contains(local) })
+        let shouldIgnore = !overControl
+        if window.ignoresMouseEvents != shouldIgnore {
+            window.ignoresMouseEvents = shouldIgnore
+        }
     }
 }

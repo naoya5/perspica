@@ -70,8 +70,11 @@ final class OverlayModel {
     var phase: Phase = .idle
     var translationFailure: TranslationCoordinator.TranslationFailure?
     var blocks: [OverlayBlock] = []
-    /// Where the window claims clicks: the blocks and the bottom band.
+    /// Where the window claims clicks: the blocks, bottom band and live capsule.
     var hitRects: [CGRect] = []
+    /// Control-only hit rects (bottom band + top live capsule) used to toggle
+    /// native WindowServer pass-through while scrolling in live-follow mode.
+    var controlHitRects: [CGRect] = []
     /// True while ⌥ is held, so the source shows instead of the translation.
     var optionDown = false
     /// Toggled by the band's 「原文を表示」 item.
@@ -133,6 +136,7 @@ final class OverlayModel {
         blocks = []
         translationFailure = nil
         hitRects = []
+        controlHitRects = []
         toast = nil
         showSource = false
         isLiveFollowEnabled = false

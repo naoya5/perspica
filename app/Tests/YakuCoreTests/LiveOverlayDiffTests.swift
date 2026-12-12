@@ -374,4 +374,80 @@ struct LiveOverlayDiffTests {
         #expect(toEmpty.indexesNeedingTranslation.isEmpty)
         #expect(toEmpty.removedIDs == [9])
     }
+
+    // MARK: - Scene cut detection & multi-frame stability
+
+    @Test("scene cut distinguishes abrupt tab/app switch from correlated vertical scroll")
+    func sceneCutDetectionDistinguishesTabSwitchFromScroll() {
+        let doc0 = LiveOverlayDiff.fingerprint(of: syntheticDocumentImage(width: 128, height: 256, scrollY: 0))
+        let docScrolled = LiveOverlayDiff.fingerprint(of: syntheticDocumentImage(width: 128, height: 256, scrollY: 48))
+        let darkTab = LiveOverlayDiff.fingerprint(of: solidImage(width: 128, height: 256, luma: 28))
+
+        // First frame (nil previous) is never a scene cut.
+        #expect(!LiveOverlayDiff.isSceneCut(from: nil, to: doc0, scrollEstimate: nil))
+
+        // Identical frame is never a scene cut.
+        #expect(!LiveOverlayDiff.isSceneCut(from: doc0, to: doc0, scrollEstimate: nil))
+
+        // Correlated vertical scroll must not be mistaken for a scene cut.
+        let scrollEst = LiveOverlayDiff.estimateVerticalScroll(from: doc0, to: docScrolled)
+        #expect(scrollEst != nil)
+        #expect(!LiveOverlayDiff.isSceneCut(from: doc0, to: docScrolled, scrollEstimate: scrollEst))
+
+        // Switching to a completely different dark app/tab triggers scene cut.
+        let cutEst = LiveOverlayDiff.estimateVerticalScroll(from: doc0, to: darkTab)
+        #expect(LiveOverlayDiff.isSceneCut(from: doc0, to: darkTab, scrollEstimate: cutEst))
+    }
+
+    @Test("app switch debounce is faster than scroll debounce for responsive tab clearing")
+    func appSwitchDebounceIsFasterThanScrollDebounce() {
+        #expect(LiveOverlayDiff.AdaptiveBackoff.appSwitchDebounceNanoseconds == 250_000_000)
+        #expect(LiveOverlayDiff.AdaptiveBackoff.scrollDebounceNanoseconds == 380_000_000)
+        #expect(
+            LiveOverlayDiff.AdaptiveBackoff.appSwitchDebounceNanoseconds
+                < LiveOverlayDiff.AdaptiveBackoff.scrollDebounceNanoseconds
+        )
+    }
+
+    @Test("multi-frame continuous scroll preserves block identities and cancels off-screen IDs")
+    func multiFrameContinuousScrollStability() {
+        // Frame 0: blocks A (id 1), B (id 2), C (id 3)
+        let frame0 = [
+            LiveOverlayDiff.TrackedBlock(id: 1, text: "Paragraph A", rect: CGRect(x: 40, y: 40, width: 280, height: 24), translation: "段落A"),
+            LiveOverlayDiff.TrackedBlock(id: 2, text: "Paragraph B", rect: CGRect(x: 40, y: 140, width: 280, height: 24), translation: "段落B"),
+            LiveOverlayDiff.TrackedBlock(id: 3, text: "Paragraph C", rect: CGRect(x: 40, y: 240, width: 280, height: 24), translation: "段落C"),
+        ]
+
+        // Frame 1: scroll down 100px -> A exits, B & C shift up, D enters.
+        let next1 = [
+            ocrBlock("Paragraph B", x: 40, y: 40, width: 280, height: 24),
+            ocrBlock("Paragraph C", x: 40, y: 140, width: 280, height: 24),
+            ocrBlock("Paragraph D", x: 40, y: 240, width: 280, height: 24),
+        ]
+        let diff1 = LiveOverlayDiff.diff(previous: frame0, next: next1, estimatedScrollDy: -100)
+        #expect(diff1.removedIDs == [1])
+        #expect(diff1.matched.map(\.previousID) == [2, 3])
+        #expect(diff1.indexesNeedingTranslation == [2])
+
+        // Simulate frame 1 after D is assigned id 4 (still pending translation: nil).
+        let frame1 = [
+            LiveOverlayDiff.TrackedBlock(id: 2, text: "Paragraph B", rect: next1[0].rect, translation: "段落B"),
+            LiveOverlayDiff.TrackedBlock(id: 3, text: "Paragraph C", rect: next1[1].rect, translation: "段落C"),
+            LiveOverlayDiff.TrackedBlock(id: 4, text: "Paragraph D", rect: next1[2].rect, translation: nil),
+        ]
+
+        // Frame 2: scroll down another 100px -> B exits, C & D shift up, E enters.
+        let next2 = [
+            ocrBlock("Paragraph C", x: 40, y: 40, width: 280, height: 24),
+            ocrBlock("Paragraph D", x: 40, y: 140, width: 280, height: 24),
+            ocrBlock("Paragraph E", x: 40, y: 240, width: 280, height: 24),
+        ]
+        let diff2 = LiveOverlayDiff.diff(previous: frame1, next: next2, estimatedScrollDy: -100)
+        #expect(diff2.removedIDs == [2])
+        #expect(diff2.matched.map(\.previousID) == [3, 4])
+        #expect(diff2.matched[0].translation == "段落C")
+        #expect(diff2.matched[1].translation == nil)
+        // Both pending D (index 1) and new E (index 2) need translation; C (index 0) does not.
+        #expect(diff2.indexesNeedingTranslation == [1, 2])
+    }
 }
