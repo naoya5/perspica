@@ -197,8 +197,127 @@ public enum LiveOverlayDiff {
 
     // MARK: - Frame fingerprinting
 
+    private struct RGBChannelOffsets {
+        let r: Int
+        let g: Int
+        let b: Int
+    }
+
+    /// Resolves byte offsets for standard 32bpp 8bpc integer RGB layouts
+    /// (BGRA/RGBA/ARGB/ABGR) so `CGDataProvider` memory can be sampled directly
+    /// without an intermediate `CGContext` redraw.
+    private static func direct32bppChannelOffsets(for cgImage: CGImage) -> RGBChannelOffsets? {
+        guard cgImage.bitsPerPixel == 32,
+              cgImage.bitsPerComponent == 8,
+              !cgImage.bitmapInfo.contains(.floatComponents) else {
+            return nil
+        }
+        if let space = cgImage.colorSpace, space.model != .rgb {
+            return nil
+        }
+        let byteOrder = cgImage.bitmapInfo.intersection(.byteOrderMask)
+        let alpha = cgImage.alphaInfo
+        switch (byteOrder, alpha) {
+        case (.byteOrder32Little, .premultipliedFirst),
+             (.byteOrder32Little, .first),
+             (.byteOrder32Little, .noneSkipFirst):
+            // Memory layout: B, G, R, A (macOS ScreenCaptureKit / native BGRA).
+            return RGBChannelOffsets(r: 2, g: 1, b: 0)
+        case (.byteOrder32Little, .premultipliedLast),
+             (.byteOrder32Little, .last),
+             (.byteOrder32Little, .noneSkipLast):
+            // Memory layout: A, B, G, R.
+            return RGBChannelOffsets(r: 3, g: 2, b: 1)
+        case (.byteOrder32Big, .premultipliedLast),
+             (.byteOrder32Big, .last),
+             (.byteOrder32Big, .noneSkipLast),
+             (.byteOrderDefault, .premultipliedLast),
+             (.byteOrderDefault, .last),
+             (.byteOrderDefault, .noneSkipLast):
+            // Memory layout: R, G, B, A.
+            return RGBChannelOffsets(r: 0, g: 1, b: 2)
+        case (.byteOrder32Big, .premultipliedFirst),
+             (.byteOrder32Big, .first),
+             (.byteOrder32Big, .noneSkipFirst),
+             (.byteOrderDefault, .premultipliedFirst),
+             (.byteOrderDefault, .first),
+             (.byteOrderDefault, .noneSkipFirst):
+            // Memory layout: A, R, G, B.
+            return RGBChannelOffsets(r: 1, g: 2, b: 3)
+        default:
+            return nil
+        }
+    }
+
+    /// Computes a lightweight luminance grid fingerprint directly from a
+    /// `CGImage`.
+    ///
+    /// For standard 32bpp BGRA/RGBA images (such as ScreenCaptureKit frames),
+    /// reads directly from `CGDataProvider` with zero intermediate `CGContext`
+    /// redraw or full-frame copy. Non-standard pixel formats fall back safely
+    /// to RGBA8 decoding via `PixelImage`.
+    public static func fingerprint(
+        of cgImage: CGImage,
+        gridWidth: Int = defaultGridSize,
+        gridHeight: Int = defaultGridSize
+    ) -> FrameFingerprint {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0, gridWidth > 0, gridHeight > 0 else {
+            return FrameFingerprint(
+                imageWidth: width,
+                imageHeight: height,
+                gridWidth: 0,
+                gridHeight: 0,
+                samples: [],
+                rowProfile: []
+            )
+        }
+
+        let bytesPerRow = cgImage.bytesPerRow
+        if let offsets = direct32bppChannelOffsets(for: cgImage),
+           bytesPerRow >= width &* 4,
+           let cfData = cgImage.dataProvider?.data,
+           let basePtr = CFDataGetBytePtr(cfData) {
+            let requiredBytes = (height - 1) &* bytesPerRow &+ width &* 4
+            if CFDataGetLength(cfData) >= requiredBytes {
+                return sampleLuminanceGrid(
+                    base: basePtr,
+                    width: width,
+                    height: height,
+                    bytesPerRow: bytesPerRow,
+                    offsets: offsets,
+                    gridWidth: gridWidth,
+                    gridHeight: gridHeight
+                )
+            }
+        }
+
+        return fingerprintFallback(of: cgImage, gridWidth: gridWidth, gridHeight: gridHeight)
+    }
+
+    /// Safe fallback path that normalizes non-standard `CGImage` pixel formats
+    /// into RGBA8 before running the SIMD luminance sampler.
+    internal static func fingerprintFallback(
+        of cgImage: CGImage,
+        gridWidth: Int = defaultGridSize,
+        gridHeight: Int = defaultGridSize
+    ) -> FrameFingerprint {
+        guard let pixels = PixelImage(cgImage: cgImage) else {
+            return FrameFingerprint(
+                imageWidth: cgImage.width,
+                imageHeight: cgImage.height,
+                gridWidth: 0,
+                gridHeight: 0,
+                samples: [],
+                rowProfile: []
+            )
+        }
+        return fingerprint(of: pixels, gridWidth: gridWidth, gridHeight: gridHeight)
+    }
+
     /// Computes a lightweight luminance grid fingerprint and horizontal band
-    /// profile for `image` in a single tight pass.
+    /// profile for `image` in a single SIMD-accelerated pass.
     public static func fingerprint(
         of image: PixelImage,
         gridWidth: Int = defaultGridSize,
@@ -229,54 +348,113 @@ public enum LiveOverlayDiff {
             )
         }
 
+        return image.pixels.withUnsafeBufferPointer { pixelBuffer in
+            guard let base = pixelBuffer.baseAddress else {
+                return FrameFingerprint(
+                    imageWidth: width,
+                    imageHeight: height,
+                    gridWidth: 0,
+                    gridHeight: 0,
+                    samples: [],
+                    rowProfile: []
+                )
+            }
+            return sampleLuminanceGrid(
+                base: base,
+                width: width,
+                height: height,
+                bytesPerRow: width &* 4,
+                offsets: RGBChannelOffsets(r: 0, g: 1, b: 2),
+                gridWidth: gridWidth,
+                gridHeight: gridHeight
+            )
+        }
+    }
+
+    /// Samples a `gridWidth x gridHeight` BT.709 fixed-point luminance grid
+    /// (`(54*R + 183*G + 19*B) >> 8`) and horizontal mean profile using
+    /// 16-wide `SIMD16<UInt16>` NEON vector arithmetic.
+    private static func sampleLuminanceGrid(
+        base: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        offsets: RGBChannelOffsets,
+        gridWidth: Int,
+        gridHeight: Int
+    ) -> FrameFingerprint {
         let cols = min(gridWidth, width)
         let rows = min(gridHeight, height)
-        let totalSamples = cols * rows
-        let twoCols = cols * 2
-        let twoRows = rows * 2
+        let totalSamples = cols &* rows
+        let twoCols = cols &* 2
+        let twoRows = rows &* 2
 
-        // Precompute column byte offsets once per frame (stack-sized for 32 cols).
         let colByteOffsets = Array<Int>(unsafeUninitializedCapacity: cols) { buffer, initializedCount in
             for col in 0..<cols {
-                let x = min(width - 1, ((col * 2 + 1) * width) / twoCols)
+                let x = min(width - 1, ((col &* 2 &+ 1) &* width) / twoCols)
                 buffer[col] = x &* 4
             }
             initializedCount = cols
         }
 
+        let rOff = offsets.r
+        let gOff = offsets.g
+        let bOff = offsets.b
+        let coeffR = SIMD16<UInt16>(repeating: 54)
+        let coeffG = SIMD16<UInt16>(repeating: 183)
+        let coeffB = SIMD16<UInt16>(repeating: 19)
+
         var rowProfile = [UInt8](repeating: 0, count: rows)
         let samples = Array<UInt8>(unsafeUninitializedCapacity: totalSamples) { outSamples, initializedCount in
-            image.pixels.withUnsafeBufferPointer { pixelBuffer in
-                guard let base = pixelBuffer.baseAddress else {
+            colByteOffsets.withUnsafeBufferPointer { colBuffer in
+                guard let colOffsets = colBuffer.baseAddress else {
                     initializedCount = 0
                     return
                 }
-                colByteOffsets.withUnsafeBufferPointer { colBuffer in
-                    guard let colOffsets = colBuffer.baseAddress else {
-                        initializedCount = 0
-                        return
-                    }
-                    var writeIndex = 0
-                    let rowStrideBytes = width &* 4
-                    for row in 0..<rows {
-                        let y = min(height - 1, ((row * 2 + 1) * height) / twoRows)
-                        let rowBase = base.advanced(by: y &* rowStrideBytes)
-                        var rowSum = 0
-                        for col in 0..<cols {
-                            let pixelPtr = rowBase.advanced(by: colOffsets[col])
-                            let r = Int(pixelPtr[0])
-                            let g = Int(pixelPtr[1])
-                            let b = Int(pixelPtr[2])
-                            // Rec. 601 integer luminance approximation (77 + 150 + 29 = 256).
-                            let luma = (77 &* r &+ 150 &* g &+ 29 &* b) >> 8
-                            outSamples[writeIndex] = UInt8(truncatingIfNeeded: luma)
-                            rowSum &+= luma
-                            writeIndex &+= 1
+                var writeIndex = 0
+                let simdCols = cols & ~15
+                for row in 0..<rows {
+                    let y = min(height - 1, ((row &* 2 &+ 1) &* height) / twoRows)
+                    let rowBase = base.advanced(by: y &* bytesPerRow)
+                    var rowSum = 0
+
+                    // 16-wide NEON vector loop (2 iterations per row for default 32-col grid).
+                    // Max lane sum is 255 * (54 + 183 + 19) = 65,280 <= UInt16.max (no overflow).
+                    var col = 0
+                    while col < simdCols {
+                        var rVec = SIMD16<UInt16>()
+                        var gVec = SIMD16<UInt16>()
+                        var bVec = SIMD16<UInt16>()
+                        for lane in 0..<16 {
+                            let pixelPtr = rowBase.advanced(by: colOffsets[col &+ lane])
+                            rVec[lane] = UInt16(pixelPtr[rOff])
+                            gVec[lane] = UInt16(pixelPtr[gOff])
+                            bVec[lane] = UInt16(pixelPtr[bOff])
                         }
-                        rowProfile[row] = UInt8(truncatingIfNeeded: rowSum / cols)
+                        let lumaVec = (rVec &* coeffR &+ gVec &* coeffG &+ bVec &* coeffB) &>> 8
+                        rowSum &+= Int(lumaVec.wrappedSum())
+                        for lane in 0..<16 {
+                            outSamples[writeIndex &+ lane] = UInt8(truncatingIfNeeded: lumaVec[lane])
+                        }
+                        writeIndex &+= 16
+                        col &+= 16
                     }
-                    initializedCount = writeIndex
+
+                    // Scalar tail for grids whose width is not a multiple of 16.
+                    while col < cols {
+                        let pixelPtr = rowBase.advanced(by: colOffsets[col])
+                        let r = Int(pixelPtr[rOff])
+                        let g = Int(pixelPtr[gOff])
+                        let b = Int(pixelPtr[bOff])
+                        let luma = (54 &* r &+ 183 &* g &+ 19 &* b) >> 8
+                        outSamples[writeIndex] = UInt8(truncatingIfNeeded: luma)
+                        rowSum &+= luma
+                        writeIndex &+= 1
+                        col &+= 1
+                    }
+                    rowProfile[row] = UInt8(truncatingIfNeeded: rowSum / cols)
                 }
+                initializedCount = writeIndex
             }
         }
 
@@ -288,6 +466,15 @@ public enum LiveOverlayDiff {
             samples: samples,
             rowProfile: rowProfile
         )
+    }
+
+    @inline(__always)
+    private static func loadSIMD16(_ ptr: UnsafePointer<UInt8>) -> SIMD16<UInt8> {
+        var vector = SIMD16<UInt8>()
+        withUnsafeMutableBytes(of: &vector) { dst in
+            dst.copyMemory(from: UnsafeRawBufferPointer(start: ptr, count: 16))
+        }
+        return vector
     }
 
     private static func computeRowProfile(samples: [UInt8], gridWidth: Int, gridHeight: Int) -> [UInt8] {
@@ -322,16 +509,30 @@ public enum LiveOverlayDiff {
         let count = previous.samples.count
         guard count > 0 else { return 0.0 }
 
+        let tolVec = SIMD16<UInt8>(repeating: pixelTolerance)
+        let zeroVec = SIMD16<UInt8>(repeating: 0)
         let tolerance = Int(pixelTolerance)
         var changed = 0
         previous.samples.withUnsafeBufferPointer { prevBuf in
             current.samples.withUnsafeBufferPointer { currBuf in
                 guard let p = prevBuf.baseAddress, let c = currBuf.baseAddress else { return }
-                for index in 0..<count {
+                var index = 0
+                let simdEnd = count & ~15
+                while index < simdEnd {
+                    let pVec = loadSIMD16(p.advanced(by: index))
+                    let cVec = loadSIMD16(c.advanced(by: index))
+                    let absDiff = pointwiseMax(pVec, cVec) &- pointwiseMin(pVec, cVec)
+                    let mask = absDiff .> tolVec
+                    let laneFlags = zeroVec.replacing(with: 1, where: mask)
+                    changed &+= Int(laneFlags.wrappedSum())
+                    index &+= 16
+                }
+                while index < count {
                     let delta = Int(p[index]) - Int(c[index])
                     if delta > tolerance || delta < -tolerance {
                         changed &+= 1
                     }
+                    index &+= 1
                 }
             }
         }
@@ -460,14 +661,68 @@ public enum LiveOverlayDiff {
     }
 
     private static func hasVerticalStructure(_ profile: [UInt8]) -> Bool {
-        guard let first = profile.first else { return false }
-        var minVal = first
-        var maxVal = first
-        for value in profile {
-            if value < minVal { minVal = value }
-            if value > maxVal { maxVal = value }
+        let count = profile.count
+        guard count > 0 else { return false }
+        var minVal: UInt8 = 255
+        var maxVal: UInt8 = 0
+        profile.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            var index = 0
+            let simdEnd = count & ~15
+            if simdEnd > 0 {
+                var minVec = SIMD16<UInt8>(repeating: 255)
+                var maxVec = SIMD16<UInt8>(repeating: 0)
+                while index < simdEnd {
+                    let v = loadSIMD16(ptr.advanced(by: index))
+                    minVec = pointwiseMin(minVec, v)
+                    maxVec = pointwiseMax(maxVec, v)
+                    index &+= 16
+                }
+                minVal = minVec.min()
+                maxVal = maxVec.max()
+            }
+            while index < count {
+                let value = ptr[index]
+                if value < minVal { minVal = value }
+                if value > maxVal { maxVal = value }
+                index &+= 1
+            }
         }
         return Int(maxVal) - Int(minVal) >= 12
+    }
+
+    /// Branchless ARM64 NEON `SIMD16<UInt8>` -> `SIMD16<UInt16>` mean absolute
+    /// difference over two contiguous byte ranges.
+    private static func simdMeanAbsoluteDifference(
+        prev: UnsafePointer<UInt8>,
+        curr: UnsafePointer<UInt8>,
+        count: Int
+    ) -> Double {
+        guard count > 0 else { return Double.greatestFiniteMagnitude }
+        var totalSum = 0
+        var index = 0
+        let simdEnd = count & ~15
+        // Flush `SIMD16<UInt16>` accumulator every 255 chunks (255 * 255 = 65,025 <= UInt16.max).
+        while index < simdEnd {
+            let batchEnd = min(simdEnd, index &+ 255 &* 16)
+            var acc = SIMD16<UInt16>(repeating: 0)
+            while index < batchEnd {
+                let pVec = loadSIMD16(prev.advanced(by: index))
+                let cVec = loadSIMD16(curr.advanced(by: index))
+                let absDiff = pointwiseMax(pVec, cVec) &- pointwiseMin(pVec, cVec)
+                acc &+= SIMD16<UInt16>(truncatingIfNeeded: absDiff)
+                index &+= 16
+            }
+            for lane in 0..<16 {
+                totalSum &+= Int(acc[lane])
+            }
+        }
+        while index < count {
+            let delta = Int(prev[index]) - Int(curr[index])
+            totalSum &+= delta >= 0 ? delta : -delta
+            index &+= 1
+        }
+        return Double(totalSum) / Double(count)
     }
 
     private static func profileShiftMAD(_ previous: [UInt8], _ current: [UInt8], shift: Int) -> Double {
@@ -477,12 +732,18 @@ public enum LiveOverlayDiff {
         let overlap = endPrev - startPrev
         guard overlap > 0 else { return Double.greatestFiniteMagnitude }
 
-        var sum = 0
-        for row in startPrev..<endPrev {
-            let delta = Int(previous[row]) - Int(current[row + shift])
-            sum &+= delta >= 0 ? delta : -delta
+        return previous.withUnsafeBufferPointer { prevBuf in
+            current.withUnsafeBufferPointer { currBuf in
+                guard let p = prevBuf.baseAddress, let c = currBuf.baseAddress else {
+                    return Double.greatestFiniteMagnitude
+                }
+                return simdMeanAbsoluteDifference(
+                    prev: p.advanced(by: startPrev),
+                    curr: c.advanced(by: startPrev &+ shift),
+                    count: overlap
+                )
+            }
         }
-        return Double(sum) / Double(overlap)
     }
 
     private static func gridRowShiftMAD(
@@ -497,21 +758,19 @@ public enum LiveOverlayDiff {
         let overlapRows = endPrev - startPrev
         guard overlapRows > 0 else { return Double.greatestFiniteMagnitude }
 
-        var sum = 0
-        previous.samples.withUnsafeBufferPointer { prevBuf in
+        let totalCells = overlapRows &* cols
+        return previous.samples.withUnsafeBufferPointer { prevBuf in
             current.samples.withUnsafeBufferPointer { currBuf in
-                guard let p = prevBuf.baseAddress, let c = currBuf.baseAddress else { return }
-                for row in startPrev..<endPrev {
-                    let prevStart = row &* cols
-                    let currStart = (row + shift) &* cols
-                    for col in 0..<cols {
-                        let delta = Int(p[prevStart + col]) - Int(c[currStart + col])
-                        sum &+= delta >= 0 ? delta : -delta
-                    }
+                guard let p = prevBuf.baseAddress, let c = currBuf.baseAddress else {
+                    return Double.greatestFiniteMagnitude
                 }
+                return simdMeanAbsoluteDifference(
+                    prev: p.advanced(by: startPrev &* cols),
+                    curr: c.advanced(by: (startPrev &+ shift) &* cols),
+                    count: totalCells
+                )
             }
         }
-        return Double(sum) / Double(overlapRows * cols)
     }
 
     // MARK: - Block differential matching

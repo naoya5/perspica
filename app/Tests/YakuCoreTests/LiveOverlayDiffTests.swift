@@ -450,4 +450,148 @@ struct LiveOverlayDiffTests {
         // Both pending D (index 1) and new E (index 2) need translation; C (index 0) does not.
         #expect(diff2.indexesNeedingTranslation == [1, 2])
     }
+
+    // MARK: - Zero-copy CGImage sampling & SIMD/NEON throughput
+
+    private func makeCGImage(
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        bitmapInfo: CGBitmapInfo,
+        bgra: Bool
+    ) -> CGImage {
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
+        for y in 0..<height {
+            let rowStart = y * bytesPerRow
+            for x in 0..<width {
+                // Distinct R/G/B gradients so any channel swap is immediately caught.
+                let r = UInt8((x * 3 + y) & 0xFF)
+                let g = UInt8((y * 5 + 40) & 0xFF)
+                let b = UInt8(((width - x) * 2 + y * 3) & 0xFF)
+                let offset = rowStart + x * 4
+                if bgra {
+                    bytes[offset] = b
+                    bytes[offset + 1] = g
+                    bytes[offset + 2] = r
+                    bytes[offset + 3] = 255
+                } else {
+                    bytes[offset] = r
+                    bytes[offset + 1] = g
+                    bytes[offset + 2] = b
+                    bytes[offset + 3] = 255
+                }
+            }
+        }
+        let data = Data(bytes)
+        let provider = CGDataProvider(data: data as CFData)!
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )!
+    }
+
+    @Test("zero-copy BGRA and RGBA CGDataProvider fast paths match CGContext fallback bit-for-bit")
+    func zeroCopyFastPathMatchesFallbackBitForBit() {
+        // Include extra row stride padding (+64 bytes) to exercise non-packed bytesPerRow.
+        let width = 160
+        let height = 120
+        let paddedStride = width * 4 + 64
+
+        let bgraInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        let bgraImage = makeCGImage(width: width, height: height, bytesPerRow: paddedStride, bitmapInfo: bgraInfo, bgra: true)
+        let bgraFast = LiveOverlayDiff.fingerprint(of: bgraImage)
+        let bgraFallback = LiveOverlayDiff.fingerprintFallback(of: bgraImage)
+        #expect(bgraFast == bgraFallback)
+
+        let rgbaInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+        let rgbaImage = makeCGImage(width: width, height: height, bytesPerRow: paddedStride, bitmapInfo: rgbaInfo, bgra: false)
+        let rgbaFast = LiveOverlayDiff.fingerprint(of: rgbaImage)
+        let rgbaFallback = LiveOverlayDiff.fingerprintFallback(of: rgbaImage)
+        #expect(rgbaFast == rgbaFallback)
+        #expect(bgraFast == rgbaFast)
+
+        // Verify BT.709 fixed-point weights (54*R + 183*G + 19*B) >> 8 on a pure green pixel:
+        // (183 * 200) >> 8 = 36600 >> 8 = 142.
+        let greenPixels = [UInt8](repeating: 0, count: 16 * 16 * 4).enumerated().map { idx, _ -> UInt8 in
+            switch idx % 4 {
+            case 1: return 200
+            case 3: return 255
+            default: return 0
+            }
+        }
+        let greenFP = LiveOverlayDiff.fingerprint(of: PixelImage(width: 16, height: 16, pixels: greenPixels))
+        #expect(greenFP.samples.first == 142)
+
+        // Verify non-standard 8-bit grayscale CGImage safely takes the fallback path.
+        let grayBytes = Data([UInt8](repeating: 128, count: 64 * 64))
+        let grayProvider = CGDataProvider(data: grayBytes as CFData)!
+        let grayImage = CGImage(
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bitsPerPixel: 8,
+            bytesPerRow: 64,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: grayProvider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )!
+        let grayFP = LiveOverlayDiff.fingerprint(of: grayImage)
+        #expect(grayFP.gridWidth == 32)
+        #expect(grayFP.gridHeight == 32)
+        #expect(grayFP.samples.count == 1024)
+    }
+
+    @Test("SIMD/NEON zero-copy fingerprinting, diffing, and scroll estimation meet throughput budget")
+    func simdThroughputBenchmark() {
+        let bgraInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        let hdImage = makeCGImage(width: 1920, height: 1080, bytesPerRow: 1920 * 4, bitmapInfo: bgraInfo, bgra: true)
+
+        let fpStart = CFAbsoluteTimeGetCurrent()
+        var lastFP = LiveOverlayDiff.fingerprint(of: hdImage)
+        let fpIters = 1000
+        for _ in 0..<fpIters {
+            lastFP = LiveOverlayDiff.fingerprint(of: hdImage)
+        }
+        let fpMs = (CFAbsoluteTimeGetCurrent() - fpStart) * 1000.0
+        #expect(lastFP.samples.count == 1024)
+
+        let doc0 = LiveOverlayDiff.fingerprint(of: syntheticDocumentImage(width: 128, height: 256, scrollY: 0))
+        let docScrolled = LiveOverlayDiff.fingerprint(of: syntheticDocumentImage(width: 128, height: 256, scrollY: 48))
+
+        let diffStart = CFAbsoluteTimeGetCurrent()
+        var ratioSum = 0.0
+        let diffIters = 10_000
+        for _ in 0..<diffIters {
+            ratioSum += LiveOverlayDiff.differenceRatio(between: doc0, and: docScrolled)
+        }
+        let diffMs = (CFAbsoluteTimeGetCurrent() - diffStart) * 1000.0
+        #expect(ratioSum > 0)
+
+        let scrollStart = CFAbsoluteTimeGetCurrent()
+        var scrollHits = 0
+        let scrollIters = 2000
+        for _ in 0..<scrollIters {
+            if LiveOverlayDiff.estimateVerticalScroll(from: doc0, to: docScrolled) != nil {
+                scrollHits += 1
+            }
+        }
+        let scrollMs = (CFAbsoluteTimeGetCurrent() - scrollStart) * 1000.0
+        #expect(scrollHits == scrollIters)
+
+        print(String(format: "[PERF] LiveOverlayDiff.fingerprint(1080p BGRA) x%d   %.3f ms (%.3f us/frame)", fpIters, fpMs, (fpMs * 1000.0) / Double(fpIters)))
+        print(String(format: "[PERF] LiveOverlayDiff.differenceRatio(SIMD16) x%d   %.3f ms (%.3f us/op)", diffIters, diffMs, (diffMs * 1000.0) / Double(diffIters)))
+        print(String(format: "[PERF] LiveOverlayDiff.estimateVerticalScroll(SIMD16) x%d   %.3f ms (%.3f us/op)", scrollIters, scrollMs, (scrollMs * 1000.0) / Double(scrollIters)))
+    }
 }

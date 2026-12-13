@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
 import YakuCore
 
 /// Owns the whole F4 flow (SPEC 4.6): the region picker, the capture, the text
@@ -32,6 +33,9 @@ final class OverlayController {
     private var nextBlockID = 0
     /// Target region in global CoreGraphics points for live-follow recaptures.
     private var activeCaptureRect: CGRect?
+    /// Zero-overhead Instruments signpost emitter for live frame diff, OCR,
+    /// and differential translation intervals (never records user text).
+    private static let signposter = OSSignposter(subsystem: "com.perspica.yaku", category: "LiveOverlay")
     /// Luminance fingerprint of the last processed frame for skipping static OCR.
     private var lastFrameFingerprint: LiveOverlayDiff.FrameFingerprint?
     private var livePollTask: Task<Void, Never>?
@@ -1104,23 +1108,33 @@ final class OverlayController {
 
             let image = capture.image
             let previousFingerprint = lastFrameFingerprint
-            guard let pixels = try await Self.background({ PixelImage(cgImage: image) }) else { return }
-            let fingerprint = try await Self.background {
-                LiveOverlayDiff.fingerprint(of: pixels)
+            // Run idle background polls at `.utility` QoS (Apple Silicon E-cores) and
+            // active user-triggered refreshes at `.userInitiated` QoS (P-cores).
+            let diffPriority: TaskPriority = (trigger == "poll" && !force) ? .utility : .userInitiated
+
+            let diffState = Self.signposter.beginInterval("LiveFrameDiff")
+            let diffEval = try await Self.background(priority: diffPriority) {
+                () -> (LiveOverlayDiff.FrameFingerprint, Bool, LiveOverlayDiff.VerticalScrollEstimate?) in
+                // Zero-copy direct CGDataProvider luminance sampling avoids allocating
+                // a full-screen PixelImage on static frames.
+                let fp = LiveOverlayDiff.fingerprint(of: image)
+                let changed = force || LiveOverlayDiff.hasMeaningfulChange(from: previousFingerprint, to: fp)
+                guard changed else { return (fp, false, nil) }
+                let scroll = previousFingerprint.flatMap {
+                    LiveOverlayDiff.estimateVerticalScroll(from: $0, to: fp)
+                }
+                return (fp, true, scroll)
             }
-            if !force, !LiveOverlayDiff.hasMeaningfulChange(from: previousFingerprint, to: fingerprint) {
+            let fingerprint = diffEval.0
+            let changed = diffEval.1
+            let scrollEstimate = diffEval.2
+            Self.signposter.endInterval("LiveFrameDiff", diffState)
+
+            if !changed {
                 liveBackoff.recordUnchanged()
                 return
             }
             liveBackoff.resetForActivity()
-            let scrollEstimate: LiveOverlayDiff.VerticalScrollEstimate?
-            if let previousFingerprint {
-                scrollEstimate = try await Self.background {
-                    LiveOverlayDiff.estimateVerticalScroll(from: previousFingerprint, to: fingerprint)
-                }
-            } else {
-                scrollEstimate = nil
-            }
             lastFrameFingerprint = fingerprint
             model.isLiveUpdating = true
 
@@ -1138,17 +1152,31 @@ final class OverlayController {
                 AppLog.write("overlay: live scene cut cleared stale blocks (\(trigger))")
             }
 
+            let ocrState = Self.signposter.beginInterval("LiveOCR")
             let language = AppSettings.shared.overlayLanguage
             let wholePass = try await ScreenOCR.wholeLines(in: image, language: language)
             let lines = wholePass.isEmpty
                 ? try await ScreenOCR.recoveredLines(in: image, language: language)
                 : wholePass
+            Self.signposter.endInterval("LiveOCR", ocrState)
             guard !Task.isCancelled,
                   generation == captureGeneration,
                   isActive,
                   model.isLiveFollowEnabled,
                   !model.isLivePaused else { return }
 
+            if lines.isEmpty {
+                translator.cancel(notify: false)
+                model.blocks = []
+                retryBlocks = []
+                model.phase = .showing
+                updateHitRects()
+                AppLog.write("overlay: live refresh (\(trigger)) found 0 blocks")
+                return
+            }
+
+            // Decode RGBA8 PixelImage only after the frame changed and OCR found lines.
+            guard let pixels = try await Self.background({ PixelImage(cgImage: image) }) else { return }
             let pointsPerPixel = 1 / max(1, capture.scale)
             let readings = try await Self.background {
                 Self.measure(lines, pixels: pixels, pointsPerPixel: pointsPerPixel)
@@ -1194,11 +1222,13 @@ final class OverlayController {
                 )
             }
             let estimatedScrollDy = scrollEstimate?.dyPixels ?? 0
+            let blockDiffState = Self.signposter.beginInterval("LiveBlockDiff")
             let diff = LiveOverlayDiff.diff(
                 previous: tracked,
                 next: nextOCRBlocks,
                 estimatedScrollDy: estimatedScrollDy
             )
+            Self.signposter.endInterval("LiveBlockDiff", blockDiffState)
             let matchedByIndex = diff.matchedByNextIndex
 
             let measured = nextOCRBlocks.map {
@@ -1425,9 +1455,10 @@ final class OverlayController {
     /// Expensive image and CoreText work never runs on the UI executor.
     /// Detached work still stops when its capture/translation is cancelled.
     nonisolated private static func background<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
         _ operation: @escaping @Sendable () -> T
     ) async throws -> T {
-        let worker = Task.detached(priority: .userInitiated) {
+        let worker = Task.detached(priority: priority) {
             try Task.checkCancellation()
             return operation()
         }
