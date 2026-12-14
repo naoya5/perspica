@@ -97,6 +97,7 @@ final class OverlayModel {
     /// out from its AppKit rect.
     var windowHeight: CGFloat = 0
     var windowWidth: CGFloat = 0
+    var screenSafeTopInset: CGFloat = 0
     /// The small 「コピーしました」 note.
     var toast: String?
     /// Demo only (`--demo-image`): the picture the blocks were read from, drawn
@@ -109,9 +110,6 @@ final class OverlayModel {
     /// The band sits in the same place the controller reports to the window.
     static let bandSize = CGSize(width: 536, height: 44)
     static let bandInset: CGFloat = 24
-    /// Floating top-center live control capsule shown while live-follow mode is active.
-    static let liveBadgeSize = CGSize(width: 368, height: 36)
-    static let liveBadgeTopInset: CGFloat = 16
     /// How much room is left between a block that grew to the right and the
     /// block it grew towards (SPEC 4.6 の 3).
     static let widenGap: CGFloat = 8
@@ -125,12 +123,10 @@ final class OverlayModel {
         )
     }
 
-    static func liveBadgeRect(windowSize: CGSize) -> CGRect {
-        CGRect(
-            x: (windowSize.width - liveBadgeSize.width) / 2,
-            y: windowSize.height - liveBadgeTopInset - liveBadgeSize.height,
-            width: liveBadgeSize.width,
-            height: liveBadgeSize.height
+    var liveBadgeRect: CGRect {
+        OverlayGeometry.liveBadgeRect(
+            windowSize: CGSize(width: windowWidth, height: windowHeight),
+            safeTopInset: screenSafeTopInset
         )
     }
 

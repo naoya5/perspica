@@ -98,6 +98,9 @@ final class OverlayController {
                 model.blocks = []
                 model.phase = translator.skippedCount > 0 ? .empty : .failed("翻訳できませんでした")
             }
+            // The notice can be outside the live capsule/band. Restore mouse
+            // delivery now so its first click doesn't go to the app underneath.
+            updateMousePassThrough()
             AppLog.write("overlay: no translated blocks after both reading passes")
             return
         }
@@ -697,6 +700,7 @@ final class OverlayController {
 
     private func showWindow(on screen: NSScreen?) {
         guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        model.screenSafeTopInset = screen.safeAreaInsets.top
         if let window {
             window.setFrame(screen.frame, display: true)
             model.windowHeight = screen.frame.height
@@ -998,12 +1002,21 @@ final class OverlayController {
     private func toggleLiveFollow() {
         guard isActive, model.canUseLiveFollow, activeCaptureRect != nil else { return }
         if model.isLiveFollowEnabled {
+            let disposition = LiveOverlayScrollGate.stopDisposition(
+                readingComplete: readingComplete, alignmentUnverified: model.isLiveFrameUnverified
+            )
+            if disposition == .dismissUnverifiedInitialCapture {
+                // This capture's whole/tiled OCR can still publish blocks.
+                // Closing cancels it instead of exposing the stale snapshot.
+                finish(reason: "live stopped during invalidated initial read")
+                return
+            }
             stopLiveFollowTasks()
             model.isLiveFollowEnabled = false
             model.isLivePaused = false
             model.isLiveUpdating = false
             model.isLiveRefreshWaitingToRetry = false
-            if model.isLiveFrameUnverified {
+            if disposition == .discardUnverifiedFrame {
                 // A frozen overlay must not revive the pre-scroll placement.
                 translator.cancel(notify: false)
                 model.blocks = []
@@ -1187,8 +1200,15 @@ final class OverlayController {
                   model.isLiveFollowEnabled,
                   !model.isLivePaused else { return }
 
-            if let window, window.frame != capture.screen.frame {
-                window.setFrame(capture.screen.frame, display: true)
+            let safeTopInset = capture.screen.safeAreaInsets.top
+            if let window, window.frame != capture.screen.frame || model.screenSafeTopInset != safeTopInset {
+                if window.frame != capture.screen.frame {
+                    window.setFrame(capture.screen.frame, display: true)
+                }
+                model.windowWidth = window.frame.width
+                model.windowHeight = window.frame.height
+                model.screenSafeTopInset = safeTopInset
+                updateHitRects()
             }
 
             let image = capture.image
@@ -1646,7 +1666,7 @@ final class OverlayController {
             rects.append(band)
             controls.append(band)
             if model.isLiveFollowEnabled {
-                let badge = OverlayModel.liveBadgeRect(windowSize: windowSize).insetBy(dx: -10, dy: -10)
+                let badge = model.liveBadgeRect.insetBy(dx: -10, dy: -10)
                 rects.append(badge)
                 controls.append(badge)
             }

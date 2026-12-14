@@ -246,7 +246,7 @@ struct OverlayRootView: View {
     /// and compact one-click controls.
     private var liveBadge: some View {
         GeometryReader { proxy in
-            let rect = OverlayModel.liveBadgeRect(windowSize: proxy.size)
+            let rect = model.liveBadgeRect
             LiveStatusCapsule(
                 isPaused: model.isLivePaused,
                 isUpdating: model.isLiveUpdating,

@@ -3,6 +3,18 @@ import Testing
 
 @Suite("Live overlay scroll settling")
 struct LiveOverlayScrollGateTests {
+    @Test("Stopping during stale initial OCR closes the overlay but a stationary stop still freezes")
+    func stopDuringInitialOCR() {
+        #expect(LiveOverlayScrollGate.stopDisposition(readingComplete: false, alignmentUnverified: true)
+                == .dismissUnverifiedInitialCapture)
+        #expect(LiveOverlayScrollGate.stopDisposition(readingComplete: true, alignmentUnverified: true)
+                == .discardUnverifiedFrame)
+        #expect(LiveOverlayScrollGate.stopDisposition(readingComplete: false, alignmentUnverified: false)
+                == .keepLastFrame)
+        #expect(LiveOverlayScrollGate.stopDisposition(readingComplete: true, alignmentUnverified: false)
+                == .keepLastFrame)
+    }
+
     @Test("Live recapture stays with the selected app and tolerates operating its own controls")
     func foregroundCaptureScope() {
         #expect(LiveOverlayScrollGate.permitsCapture(origin: 41, foreground: 41, ownPID: 2))

@@ -15,6 +15,17 @@ package struct LiveOverlayScrollGate: Sendable {
         return foreground == origin || foreground == ownPID
     }
 
+    package enum StopDisposition: Equatable {
+        case keepLastFrame
+        case discardUnverifiedFrame
+        case dismissUnverifiedInitialCapture
+    }
+
+    package static func stopDisposition(readingComplete: Bool, alignmentUnverified: Bool) -> StopDisposition {
+        guard alignmentUnverified else { return .keepLastFrame }
+        return readingComplete ? .discardUnverifiedFrame : .dismissUnverifiedInitialCapture
+    }
+
     package enum FrameUpdate: Equatable, Sendable {
         case unchanged
         case changed(LiveOverlayDiff.VerticalScrollEstimate?)

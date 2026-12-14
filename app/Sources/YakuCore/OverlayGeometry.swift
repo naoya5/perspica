@@ -4,6 +4,18 @@ import Foundation
 /// Shared geometry for coordinate conversion, backing layout, collision
 /// avoidance, and the AppKit event mask.
 public enum OverlayGeometry {
+    /// Live controls sit below the screen's unsafe top edge in AppKit points.
+    /// The view and the event mask both use this same rectangle.
+    package static func liveBadgeRect(windowSize: CGSize, safeTopInset: CGFloat) -> CGRect {
+        let size = CGSize(width: 368, height: 36)
+        return CGRect(
+            x: (windowSize.width - size.width) / 2,
+            y: windowSize.height - max(0, safeTopInset) - 16 - size.height,
+            width: size.width,
+            height: size.height
+        )
+    }
+
     /// Converts a CoreGraphics global rect (top-left of primary display, y down)
     /// into an AppKit global rect (bottom-left of primary display, y up).
     public static func appKitRect(fromCG rect: CGRect, primaryHeight: CGFloat) -> CGRect {
