@@ -224,10 +224,13 @@ struct NotchRootView: View {
                 .foregroundStyle(Color.white.opacity(0.55))
 
             HStack(spacing: 8) {
-                islandButton("開く") { onOpen(false) }
+                islandButton(model.dualPath.isEmpty ? "開く" : "翻訳版") { onOpen(false) }
                     .disabled(model.monoPath.isEmpty)
-                islandButton("対訳版") { onOpen(true) }
-                    .disabled(model.dualPath.isEmpty)
+                    .help("訳文だけの PDF を開く")
+                if !model.dualPath.isEmpty {
+                    islandButton("対訳版") { onOpen(true) }
+                        .help("左に原文、右に訳文を並べた PDF を開く")
+                }
                 islandButton("Finder で表示") { onReveal() }
                     .disabled(model.monoPath.isEmpty && model.dualPath.isEmpty)
             }

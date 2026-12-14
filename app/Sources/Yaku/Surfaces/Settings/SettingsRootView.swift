@@ -299,8 +299,11 @@ private struct PDFSettingsTab: View {
                             .fixedSize()
                     }
                 }
-                Toggle("完了したら開く", isOn: $settings.pdfOpenWhenDone)
-                Toggle("対訳版も作る", isOn: $settings.pdfMakeDual)
+                Toggle("完了したら翻訳版を開く", isOn: $settings.pdfOpenWhenDone)
+                Toggle(isOn: $settings.pdfMakeDual) {
+                    Text("見開き対訳版も作る")
+                    Text("左に原文、右に訳文を並べた PDF を追加で保存します。")
+                }
             } header: {
                 Text("出力")
             }
