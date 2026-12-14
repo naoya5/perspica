@@ -85,6 +85,11 @@ final class OverlayModel {
     var isLivePaused = false
     /// True while a debounced live recapture and OCR diff is running.
     var isLiveUpdating = false
+    /// Wheel input invalidated the positions. Keep the blocks for matching
+    /// but do not paint or hit-test them until a capture confirms placement.
+    var isLiveFrameUnverified = false
+    /// The latest live refresh failed; polling is still active.
+    var isLiveRefreshWaitingToRetry = false
     /// False for static demo images or permission screens where live recapture
     /// is unavailable.
     var canUseLiveFollow = true
@@ -142,6 +147,8 @@ final class OverlayModel {
         isLiveFollowEnabled = false
         isLivePaused = false
         isLiveUpdating = false
+        isLiveFrameUnverified = false
+        isLiveRefreshWaitingToRetry = false
         canUseLiveFollow = true
         backdrop = nil
         backdropScale = 1

@@ -73,6 +73,9 @@ final class OverlayTranslator {
     /// Deduplication state within the current run: identical normalized texts
     /// share one inference call and fan out immediately to all matching blocks.
     private var inFlightWaiters: [String: [Int]] = [:]
+    /// Inference has finished, but the controller may still be awaiting CoreText.
+    /// A live refresh must not enqueue the same blocks during that hand-off.
+    private var deliveringIDs = Set<Int>()
     private enum RunResult {
         case translated(String)
         case skipped
@@ -234,7 +237,7 @@ final class OverlayTranslator {
         }
 
         // Skip block IDs that are already queued or actively streaming.
-        var activeIDs = Set<Int>()
+        var activeIDs = deliveringIDs
         for waiters in inFlightWaiters.values {
             activeIDs.formUnion(waiters)
         }
@@ -259,8 +262,16 @@ final class OverlayTranslator {
                 queue.removeFirst(min(cursor, queue.count))
                 cursor = 0
             }
+            // A continuous scroll may keep one run alive indefinitely.
             if runResults.count > 256 {
                 runResults.removeAll(keepingCapacity: true)
+            }
+            if cacheHits.count > 256 {
+                let visibleKeys = Set(prepared.values.map(\.cacheKey))
+                cacheHits = cacheHits.filter { visibleKeys.contains($0.key) }
+            }
+            if pendingCache.count >= 256 || pendingHistory.count >= 256 {
+                flushRecords()
             }
             readingOrderTexts = allBlocks.map(\.text)
             let baseOrder: [Int]
@@ -340,9 +351,11 @@ final class OverlayTranslator {
     }
 
     private func spawnWorkers(token: Int) {
-        let wanted = min(Self.maximumConcurrent, queue.count - cursor)
-        guard wanted > activeWorkers else { return }
-        for _ in 0..<(wanted - activeWorkers) {
+        // Already-streaming workers have consumed their queue entries. Count
+        // the free slots separately so a single new item need not wait for them.
+        let additional = min(Self.maximumConcurrent - activeWorkers, queue.count - cursor)
+        guard additional > 0 else { return }
+        for _ in 0..<additional {
             let workerID = UUID()
             activeWorkers += 1
             let task = Task { [weak self] in
@@ -365,7 +378,10 @@ final class OverlayTranslator {
                         switch existing {
                         case .translated(let text):
                             AppLog.write("overlay: block \(item.blockID) dedup=reused")
+                            self.deliveringIDs.insert(item.blockID)
                             await self.onTranslation?(item.blockID, text)
+                            guard !Task.isCancelled, token == self.generation else { return }
+                            self.deliveringIDs.remove(item.blockID)
                         case .skipped:
                             self.skippedCount += 1
                         case .empty, .failed:
@@ -407,9 +423,11 @@ final class OverlayTranslator {
 
                     switch result {
                     case .translated(let text):
+                        self.deliveringIDs.formUnion(waiters)
                         for waiterIndex in waiters {
-                            guard !Task.isCancelled, token == self.generation else { return }
                             await self.onTranslation?(waiterIndex, text)
+                            guard !Task.isCancelled, token == self.generation else { return }
+                            self.deliveringIDs.remove(waiterIndex)
                         }
                     case .skipped:
                         // The leader already incremented skippedCount inside `translate`.
@@ -455,7 +473,9 @@ final class OverlayTranslator {
     /// llama-server stop generating).
     func cancel(notify: Bool = true) {
         flushRecords()
-        guard isRunning || !workers.isEmpty else { return }
+        // Completed runs retain text and cache entries for the tiled pass.
+        // Explicit cancellation (including the start of a new run) releases them.
+        let wasActive = isRunning || !workers.isEmpty
         generation += 1
         for task in workers.values { task.cancel() }
         workers = [:]
@@ -469,7 +489,9 @@ final class OverlayTranslator {
         cacheHits = [:]
         inFlightWaiters = [:]
         runResults = [:]
+        deliveringIDs.removeAll()
         isRunning = false
+        guard wasActive else { return }
         AppLog.write("overlay: translation cancelled")
         if notify { onFinished?(false) }
     }

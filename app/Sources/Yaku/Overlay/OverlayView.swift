@@ -106,19 +106,18 @@ struct OverlayRootView: View {
                         interactiveCard: !model.isLiveFollowEnabled || model.isLivePaused,
                         onCopy: { actions.copyBlock(block.id) }
                     )
-                    .focusable()
+                    .focusable(!model.isLiveFrameUnverified)
                     .focused($focusedBlock, equals: block.id)
                     .onKeyPress(.return) {
                         actions.copyBlock(block.id)
                         return .handled
                     }
                     .offset(x: displayFrame.minX - 2, y: model.windowHeight - displayFrame.maxY - 1)
-                    .animation(
-                        model.isLiveFollowEnabled && !reduceMotion
-                            ? .spring(response: 0.24, dampingFraction: 0.86)
-                            : nil,
-                        value: displayFrame
-                    )
+                    // Positions describe the underlying source pixels. Never
+                    // interpolate a card across other text after a scroll.
+                    .opacity(model.isLiveFrameUnverified ? 0 : 1)
+                    .allowsHitTesting(!model.isLiveFrameUnverified)
+                    .accessibilityHidden(model.isLiveFrameUnverified)
                     // SwiftUI otherwise hands the blocks to VoiceOver in the
                     // order the translations arrived, which is not the order
                     // they are read in (measured: 0, 1, 4, 2, 3 for the
@@ -201,6 +200,7 @@ struct OverlayRootView: View {
                     bandButton("すべてコピー", systemImage: "doc.on.doc", shortcut: "⌘C", active: false) {
                         actions.copyAll()
                     }
+                    .disabled(model.isLiveFrameUnverified || !model.blocks.contains(where: \.hasTranslation))
                     bandButton("閉じる", systemImage: "xmark", shortcut: "Esc", active: false) {
                         actions.close()
                     }
@@ -250,6 +250,8 @@ struct OverlayRootView: View {
             LiveStatusCapsule(
                 isPaused: model.isLivePaused,
                 isUpdating: model.isLiveUpdating,
+                isPositionUnverified: model.isLiveFrameUnverified,
+                isWaitingToRetry: model.isLiveRefreshWaitingToRetry,
                 showsSource: showsSource,
                 reduceMotion: reduceMotion,
                 onTogglePause: actions.toggleLivePause,
@@ -344,6 +346,8 @@ struct OverlayRootView: View {
 private struct LiveStatusCapsule: View {
     let isPaused: Bool
     let isUpdating: Bool
+    let isPositionUnverified: Bool
+    let isWaitingToRetry: Bool
     let showsSource: Bool
     let reduceMotion: Bool
     let onTogglePause: () -> Void
@@ -353,6 +357,8 @@ private struct LiveStatusCapsule: View {
 
     private var statusTitle: String {
         if isPaused { return "一時停止" }
+        if isWaitingToRetry { return "再試行待ち" }
+        if isPositionUnverified { return "位置を確認中" }
         if isUpdating { return "更新中" }
         return "ライブ追従"
     }
@@ -362,15 +368,16 @@ private struct LiveStatusCapsule: View {
             HStack(spacing: 6) {
                 LiveStatusIndicator(
                     isPaused: isPaused,
-                    isUpdating: isUpdating,
+                    isUpdating: !isWaitingToRetry && (isUpdating || isPositionUnverified),
                     reduceMotion: reduceMotion
                 )
                 Text(statusTitle)
                     .font(.system(size: Design.Font.caption, weight: .semibold))
                     .foregroundStyle(.primary)
                     .fixedSize()
-                    .contentTransition(.numericText())
             }
+            // Keep button positions stable when the status text changes.
+            .frame(minWidth: 96, alignment: .leading)
             .padding(.leading, Design.Space.xs)
 
             Divider()

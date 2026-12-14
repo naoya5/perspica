@@ -74,6 +74,44 @@ struct LiveOverlayDiffTests {
 
     // MARK: - Frame fingerprinting
 
+    @Test("odd grids keep scalar tails and the second SIMD accumulator batch")
+    func oddGridTails() {
+        // 17 x 259 = 4403 samples; both the grid and profiles end mid-vector.
+        let width = 17, height = 259
+        let image = solidImage(width: width, height: height, luma: 255)
+        var bytes = image.pixels
+        let last = bytes.count - 4
+        bytes[last + 1] = 0
+        bytes[last + 2] = 0
+        let changed = PixelImage(width: width, height: height, pixels: bytes)
+        let white = LiveOverlayDiff.fingerprint(of: image, gridWidth: width, gridHeight: height)
+        let redTail = LiveOverlayDiff.fingerprint(of: changed, gridWidth: width, gridHeight: height)
+        #expect(redTail.samples.last == 53)
+        #expect(redTail.rowProfile.last == 243)
+        #expect(LiveOverlayDiff.differenceRatio(between: white, and: redTail, pixelTolerance: 201)
+                == 1.0 / Double(width * height))
+        #expect(LiveOverlayDiff.differenceRatio(between: redTail, and: white, pixelTolerance: 202) == 0)
+
+        func frame(_ scroll: Int) -> LiveOverlayDiff.FrameFingerprint {
+            let document = syntheticDocumentImage(width: 170, height: height, scrollY: scroll)
+            return LiveOverlayDiff.fingerprint(of: document, gridWidth: width, gridHeight: height)
+        }
+        let original = frame(0), shifted = frame(7)
+        #expect(LiveOverlayDiff.estimateVerticalScroll(from: original, to: shifted)?.gridRowShift == -7)
+        #expect(LiveOverlayDiff.estimateVerticalScroll(from: shifted, to: original)?.gridRowShift == 7)
+    }
+
+    @Test("inconsistent pixel or grid sizes do not overflow before bounds validation")
+    func malformedDimensions() {
+        let badImage = PixelImage(width: .max, height: 2, pixels: [])
+        #expect(LiveOverlayDiff.fingerprint(of: badImage).samples.isEmpty)
+        let badGrid = LiveOverlayDiff.FrameFingerprint(
+            imageWidth: 12, imageHeight: 12, gridWidth: .max, gridHeight: 12, samples: []
+        )
+        #expect(badGrid.rowProfile.isEmpty)
+        #expect(LiveOverlayDiff.estimateVerticalScroll(from: badGrid, to: badGrid) == nil)
+    }
+
     @Test("identical frames report zero difference and skip OCR")
     func identicalFramesSkipOCR() {
         let image = paintedImage(width: 128, height: 128, background: 240, bandYRange: 32..<64, bandLuma: 30)
@@ -334,12 +372,30 @@ struct LiveOverlayDiffTests {
         #expect(result.indexesNeedingTranslation.isEmpty)
     }
 
+    @Test("duplicate labels prefer the nearest subpixel match and use translation only for ties")
+    func duplicateLabelTies() {
+        let previous = [
+            LiveOverlayDiff.TrackedBlock(id: 3, text: "label", rect: CGRect(x: 0, y: 0, width: 240, height: 24), translation: nil),
+            LiveOverlayDiff.TrackedBlock(id: 4, text: "label", rect: CGRect(x: 0, y: 0.25, width: 240, height: 24), translation: "ラベル"),
+            LiveOverlayDiff.TrackedBlock(id: 5, text: "unique", rect: CGRect(x: 0, y: 90, width: 240, height: 24), translation: "固有"),
+        ]
+        let next = [ocrBlock("unique", x: 0, y: 90), ocrBlock("new", x: 0, y: 52), ocrBlock("label", x: 0, y: 0)]
+        let result = LiveOverlayDiff.diff(previous: previous, next: next)
+        #expect(result.matched.map(\.previousID) == [5, 3])
+        #expect(result.matched.map(\.nextIndex) == [0, 2])
+        #expect(result.addedIndexes == [1])
+        #expect(result.removedIDs == [4])
+        #expect(result.indexesNeedingTranslation == [1, 2])
+        let tied = LiveOverlayDiff.diff(previous: previous, next: [ocrBlock("label", x: 0, y: 0.125)])
+        #expect(tied.matched.first?.previousID == 4)
+    }
+
     @Test("whitespace differences normalize cleanly across frames")
     func whitespaceNormalizationMatches() {
         let previous = [
             LiveOverlayDiff.TrackedBlock(
                 id: 7,
-                text: "  Hello   world \n",
+                text: "\u{3000}Hello \t  world \n",
                 rect: CGRect(x: 10, y: 50, width: 120, height: 20),
                 translation: "こんにちは世界"
             ),
@@ -451,7 +507,7 @@ struct LiveOverlayDiffTests {
         #expect(diff2.indexesNeedingTranslation == [1, 2])
     }
 
-    // MARK: - Zero-copy CGImage sampling & SIMD/NEON throughput
+    // MARK: - Direct CGImage sampling & SIMD/NEON throughput
 
     private func makeCGImage(
         width: Int,
@@ -499,7 +555,7 @@ struct LiveOverlayDiffTests {
         )!
     }
 
-    @Test("zero-copy BGRA and RGBA CGDataProvider fast paths match CGContext fallback bit-for-bit")
+    @Test("direct BGRA and RGBA CGDataProvider fast paths match CGContext fallback bit-for-bit")
     func zeroCopyFastPathMatchesFallbackBitForBit() {
         // Include extra row stride padding (+64 bytes) to exercise non-packed bytesPerRow.
         let width = 160
@@ -553,7 +609,7 @@ struct LiveOverlayDiffTests {
         #expect(grayFP.samples.count == 1024)
     }
 
-    @Test("SIMD/NEON zero-copy fingerprinting, diffing, and scroll estimation meet throughput budget")
+    @Test("SIMD/NEON direct fingerprinting, diffing, and scroll estimation meet throughput budget")
     func simdThroughputBenchmark() {
         let bgraInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
         let hdImage = makeCGImage(width: 1920, height: 1080, bytesPerRow: 1920 * 4, bitmapInfo: bgraInfo, bgra: true)

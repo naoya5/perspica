@@ -253,8 +253,8 @@ public enum LiveOverlayDiff {
     /// `CGImage`.
     ///
     /// For standard 32bpp BGRA/RGBA images (such as ScreenCaptureKit frames),
-    /// reads directly from `CGDataProvider` with zero intermediate `CGContext`
-    /// redraw or full-frame copy. Non-standard pixel formats fall back safely
+    /// samples the data from `CGDataProvider` without an intermediate `CGContext`
+    /// redraw. The provider may copy its bytes. Non-standard formats fall back
     /// to RGBA8 decoding via `PixelImage`.
     public static func fingerprint(
         of cgImage: CGImage,
@@ -276,20 +276,24 @@ public enum LiveOverlayDiff {
 
         let bytesPerRow = cgImage.bytesPerRow
         if let offsets = direct32bppChannelOffsets(for: cgImage),
-           bytesPerRow >= width &* 4,
+           width <= bytesPerRow / 4,
            let cfData = cgImage.dataProvider?.data,
            let basePtr = CFDataGetBytePtr(cfData) {
-            let requiredBytes = (height - 1) &* bytesPerRow &+ width &* 4
-            if CFDataGetLength(cfData) >= requiredBytes {
-                return sampleLuminanceGrid(
-                    base: basePtr,
-                    width: width,
-                    height: height,
-                    bytesPerRow: bytesPerRow,
-                    offsets: offsets,
-                    gridWidth: gridWidth,
-                    gridHeight: gridHeight
-                )
+            let length = CFDataGetLength(cfData)
+            // The final row need not include trailing padding. Avoid overflow
+            // when checking the extent before using unchecked pointer offsets.
+            if length >= width * 4, height - 1 <= (length - width * 4) / bytesPerRow {
+                return withExtendedLifetime(cfData) {
+                    sampleLuminanceGrid(
+                        base: basePtr,
+                        width: width,
+                        height: height,
+                        bytesPerRow: bytesPerRow,
+                        offsets: offsets,
+                        gridWidth: gridWidth,
+                        gridHeight: gridHeight
+                    )
+                }
             }
         }
 
@@ -336,8 +340,7 @@ public enum LiveOverlayDiff {
             )
         }
 
-        let pixelCount = width * height
-        guard image.pixels.count >= pixelCount * 4 else {
+        guard width <= image.pixels.count / 4 / height else {
             return FrameFingerprint(
                 imageWidth: width,
                 imageHeight: height,
@@ -478,7 +481,9 @@ public enum LiveOverlayDiff {
     }
 
     private static func computeRowProfile(samples: [UInt8], gridWidth: Int, gridHeight: Int) -> [UInt8] {
-        guard gridWidth > 0, gridHeight > 0, samples.count == gridWidth * gridHeight else { return [] }
+        guard gridWidth > 0, gridHeight > 0,
+              gridWidth <= samples.count / gridHeight,
+              samples.count == gridWidth * gridHeight else { return [] }
         return Array<UInt8>(unsafeUninitializedCapacity: gridHeight) { buffer, initializedCount in
             for row in 0..<gridHeight {
                 let start = row * gridWidth
@@ -587,6 +592,7 @@ public enum LiveOverlayDiff {
               previous.gridHeight == current.gridHeight,
               previous.rowProfile.count == rows,
               current.rowProfile.count == rows,
+              cols <= previous.samples.count / rows,
               previous.samples.count == rows * cols,
               current.samples.count == rows * cols else {
             return nil
@@ -779,7 +785,6 @@ public enum LiveOverlayDiff {
     /// whitespace and collapsing internal whitespace runs.
     public static func normalizeText(_ text: String) -> String {
         text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
     }
@@ -837,13 +842,20 @@ public enum LiveOverlayDiff {
             let hasTranslation: Bool
         }
 
-        var matchedPrevIndexes = Set<Int>()
-        var matchedNextIndexes = Set<Int>()
-        var matchedBlocks: [MatchedBlock] = []
-        matchedBlocks.reserveCapacity(min(previous.count, next.count))
+        // Store the pairing by dense frame index, then emit results in reading
+        // order without sorting or building a second lookup dictionary.
+        var usedPrevious = [Bool](repeating: false, count: previous.count)
+        var previousIndexByNext = [Int?](repeating: nil, count: next.count)
 
         for (key, nextIndexes) in nextByText {
             guard let prevIndexes = previousByText[key], !prevIndexes.isEmpty else { continue }
+
+            // Only duplicate labels need geometric scoring.
+            if prevIndexes.count == 1, nextIndexes.count == 1 {
+                usedPrevious[prevIndexes[0]] = true
+                previousIndexByNext[nextIndexes[0]] = prevIndexes[0]
+                continue
+            }
 
             var pairs: [CandidatePair] = []
             pairs.reserveCapacity(prevIndexes.count * nextIndexes.count)
@@ -868,7 +880,8 @@ public enum LiveOverlayDiff {
             }
 
             pairs.sort { lhs, rhs in
-                if abs(lhs.distance - rhs.distance) > 0.5 {
+                // A pairwise epsilon is not transitive and violates sort's ordering contract.
+                if lhs.distance != rhs.distance {
                     return lhs.distance < rhs.distance
                 }
                 if lhs.hasTranslation != rhs.hasTranslation {
@@ -881,44 +894,38 @@ public enum LiveOverlayDiff {
             }
 
             for pair in pairs {
-                guard !matchedPrevIndexes.contains(pair.prevIndex),
-                      !matchedNextIndexes.contains(pair.nextIndex) else { continue }
-                matchedPrevIndexes.insert(pair.prevIndex)
-                matchedNextIndexes.insert(pair.nextIndex)
-                let prev = previous[pair.prevIndex]
-                let nextRect = next[pair.nextIndex].rect
-                let delta = CGVector(
-                    dx: nextRect.minX - prev.rect.minX,
-                    dy: nextRect.minY - prev.rect.minY
-                )
-                matchedBlocks.append(MatchedBlock(
-                    nextIndex: pair.nextIndex,
-                    previousID: prev.id,
-                    translation: prev.translation,
-                    delta: delta
-                ))
+                guard !usedPrevious[pair.prevIndex], previousIndexByNext[pair.nextIndex] == nil else { continue }
+                usedPrevious[pair.prevIndex] = true
+                previousIndexByNext[pair.nextIndex] = pair.prevIndex
             }
         }
 
-        matchedBlocks.sort { $0.nextIndex < $1.nextIndex }
-
+        var matchedBlocks: [MatchedBlock] = []
+        matchedBlocks.reserveCapacity(min(previous.count, next.count))
         var addedIndexes: [Int] = []
         var indexesNeedingTranslation: [Int] = []
-        let matchedMap = Dictionary(uniqueKeysWithValues: matchedBlocks.map { ($0.nextIndex, $0) })
 
         for index in next.indices {
-            if let match = matchedMap[index] {
-                if (match.translation ?? "").isEmpty {
-                    indexesNeedingTranslation.append(index)
-                }
-            } else {
+            guard let prevIndex = previousIndexByNext[index] else {
                 addedIndexes.append(index)
+                indexesNeedingTranslation.append(index)
+                continue
+            }
+            let prev = previous[prevIndex]
+            let rect = next[index].rect
+            matchedBlocks.append(MatchedBlock(
+                nextIndex: index,
+                previousID: prev.id,
+                translation: prev.translation,
+                delta: CGVector(dx: rect.minX - prev.rect.minX, dy: rect.minY - prev.rect.minY)
+            ))
+            if (prev.translation ?? "").isEmpty {
                 indexesNeedingTranslation.append(index)
             }
         }
 
         let removedIDs = previous.enumerated().compactMap { index, block in
-            matchedPrevIndexes.contains(index) ? nil : block.id
+            usedPrevious[index] ? nil : block.id
         }
 
         return DiffResult(

@@ -23,12 +23,14 @@ enum ScreenCapturer {
     enum CaptureError: LocalizedError {
         case noDisplay
         case tooSmall
+        case foregroundChanged
         case failed(String)
 
         var errorDescription: String? {
             switch self {
             case .noDisplay: "画面が見つかりませんでした"
             case .tooSmall: "選んだ範囲が小さすぎます"
+            case .foregroundChanged: "前面のアプリが変わりました"
             case .failed(let message): message
             }
         }
@@ -36,7 +38,9 @@ enum ScreenCapturer {
 
     /// Captures `rect` (global CoreGraphics points). The rectangle is clamped to
     /// the display it lands on, because a window can stick out over an edge.
-    static func capture(rect: CGRect) async throws -> Capture {
+    static func capture(rect: CGRect, isCurrent: () -> Bool = { true }) async throws -> Capture {
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CaptureError.foregroundChanged }
         guard let screen = ScreenGeometry.screen(containingCGRect: rect) ?? NSScreen.main ?? NSScreen.screens.first else {
             throw CaptureError.noDisplay
         }
@@ -83,20 +87,25 @@ enum ScreenCapturer {
         configuration.showsCursor = false
         configuration.captureResolution = .best
 
+        // The app may change during asynchronous window enumeration. Recheck
+        // before requesting pixels and again before handing them to the caller.
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CaptureError.foregroundChanged }
+        let image: CGImage
         do {
-            let image = try await SCScreenshotManager.captureImage(
+            image = try await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: configuration
             )
-            let effectiveScale = captureRect.width > 0
-                ? CGFloat(image.width) / captureRect.width
-                : scale
-            AppLog.write("overlay: captured \(Int(captureRect.width))x\(Int(captureRect.height))pt "
-                + "→ \(image.width)x\(image.height)px scale=\(effectiveScale) display=\(display.displayID)")
-            return Capture(image: image, rect: captureRect, scale: effectiveScale, screen: screen)
         } catch {
             throw CaptureError.failed("\(error)")
         }
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CaptureError.foregroundChanged }
+        let effectiveScale = captureRect.width > 0 ? CGFloat(image.width) / captureRect.width : scale
+        AppLog.write("overlay: captured \(Int(captureRect.width))x\(Int(captureRect.height))pt "
+            + "→ \(image.width)x\(image.height)px scale=\(effectiveScale) display=\(display.displayID)")
+        return Capture(image: image, rect: captureRect, scale: effectiveScale, screen: screen)
     }
 
     /// Loads a PNG from disk for `--demo-image` (SPEC 15), so the overlay can be
