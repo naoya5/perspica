@@ -8,7 +8,12 @@ let package = Package(
     platforms: [.macOS("26.0")],
     targets: [
         .target(
+            name: "CYakuKernels",
+            cSettings: [.unsafeFlags(["-O3"], .when(configuration: .release))]
+        ),
+        .target(
             name: "YakuCore",
+            dependencies: ["CYakuKernels"],
             path: "Sources/YakuCore"
         ),
         .executableTarget(
@@ -21,5 +26,6 @@ let package = Package(
             dependencies: ["YakuCore"],
             path: "Tests/YakuCoreTests"
         ),
-    ]
+    ],
+    cLanguageStandard: .c11
 )
