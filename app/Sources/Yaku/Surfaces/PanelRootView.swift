@@ -201,9 +201,12 @@ struct PanelRootView: View {
 
             switch job.jobState {
             case .done:
-                rowButton("開く") { pdf.openOutput(job) }
-                rowButton("対訳版") { pdf.openOutput(job, dual: true) }
-                    .disabled(job.outputDualPath.isEmpty)
+                rowButton(job.outputDualPath.isEmpty ? "開く" : "翻訳版") { pdf.openOutput(job) }
+                    .help("訳文だけの PDF を開く")
+                if !job.outputDualPath.isEmpty {
+                    rowButton("対訳版") { pdf.openOutput(job, dual: true) }
+                        .help("左に原文、右に訳文を並べた PDF を開く")
+                }
                 rowButton("Finder で表示") { pdf.revealOutput(job) }
             case .running, .queued:
                 rowButton("取り消し") { pdf.cancel(job) }

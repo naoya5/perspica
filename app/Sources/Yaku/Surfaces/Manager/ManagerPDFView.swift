@@ -177,6 +177,13 @@ struct ManagerPDFView: View {
         }
         .padding(.vertical, 4)
         .contextMenu {
+            if job.jobState == .done {
+                Button("翻訳版を開く") { pdf.openOutput(job) }
+                if !job.outputDualPath.isEmpty {
+                    Button("見開き対訳版を開く") { pdf.openOutput(job, dual: true) }
+                }
+                Divider()
+            }
             Button("Finder で表示") { pdf.revealOutput(job) }
                 .disabled(job.outputMonoPath.isEmpty && job.outputDualPath.isEmpty)
             Divider()
@@ -191,13 +198,26 @@ struct ManagerPDFView: View {
         HStack(spacing: 6) {
             switch job.jobState {
             case .done:
-                Button("開く") { pdf.openOutput(job) }
+                Button(job.outputDualPath.isEmpty ? "開く" : "翻訳版") { pdf.openOutput(job) }
                     .controlSize(.small)
-                Button("対訳版") { pdf.openOutput(job, dual: true) }
+                    .help("訳文だけの PDF を開く")
+                    .accessibilityLabel("\(job.fileName) の翻訳版を開く")
+                if !job.outputDualPath.isEmpty {
+                    Button {
+                        pdf.openOutput(job, dual: true)
+                    } label: {
+                        Label("見開き対訳", systemImage: "book")
+                    }
                     .controlSize(.small)
-                    .disabled(job.outputDualPath.isEmpty)
-                Button("Finder で表示") { pdf.revealOutput(job) }
-                    .controlSize(.small)
+                    .help("左に原文、右に訳文を並べた PDF を開く")
+                    .accessibilityLabel("\(job.fileName) の見開き対訳版を開く")
+                }
+                Button { pdf.revealOutput(job) } label: {
+                    Label("Finder で表示", systemImage: "folder")
+                        .labelStyle(.iconOnly)
+                }
+                .controlSize(.small)
+                .help("Finder で表示")
             case .running, .queued:
                 Button("取り消し") { pdf.cancel(job) }
                     .controlSize(.small)

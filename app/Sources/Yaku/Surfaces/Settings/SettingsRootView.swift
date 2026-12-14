@@ -13,6 +13,7 @@ struct SettingsRootView: View {
     @Bindable var model: ManagerModel
     @Bindable var coordinator: TranslationCoordinator
     @Bindable var pdf: PDFQueue
+    @Bindable var watchFolder: PDFWatchFolder
     @Bindable var state: SettingsState
 
     @State private var contentHeight: CGFloat = 0
@@ -31,7 +32,7 @@ struct SettingsRootView: View {
             EngineSettingsTab(settings: settings, model: model, state: state)
                 .tabItem { Label(SettingsTab.engine.title, systemImage: SettingsTab.engine.systemImage) }
                 .tag(SettingsTab.engine)
-            PDFSettingsTab(settings: settings, pdf: pdf, state: state)
+            PDFSettingsTab(settings: settings, pdf: pdf, watchFolder: watchFolder, state: state)
                 .tabItem { Label(SettingsTab.pdf.title, systemImage: SettingsTab.pdf.systemImage) }
                 .tag(SettingsTab.pdf)
             OverlaySettingsTab(settings: settings, state: state)
@@ -275,6 +276,7 @@ private struct EngineSettingsTab: View {
 private struct PDFSettingsTab: View {
     @Bindable var settings: AppSettings
     @Bindable var pdf: PDFQueue
+    @Bindable var watchFolder: PDFWatchFolder
     @Bindable var state: SettingsState
 
     var body: some View {
@@ -297,19 +299,182 @@ private struct PDFSettingsTab: View {
                             .fixedSize()
                     }
                 }
-                Toggle("完了したら開く", isOn: $settings.pdfOpenWhenDone)
-                Toggle("対訳版も作る", isOn: $settings.pdfMakeDual)
+                Toggle("完了したら翻訳版を開く", isOn: $settings.pdfOpenWhenDone)
+                Toggle(isOn: $settings.pdfMakeDual) {
+                    Text("見開き対訳版も作る")
+                    Text("左に原文、右に訳文を並べた PDF を追加で保存します。")
+                }
             } header: {
                 Text("出力")
             }
 
+            Section {
+                Toggle("追加した PDF を自動翻訳", isOn: Binding(
+                    get: { settings.pdfWatchFolderEnabled },
+                    set: { enabled in
+                        if enabled && settings.pdfWatchFolderPath.isEmpty && !chooseWatchFolder() { return }
+                        settings.pdfWatchFolderEnabled = enabled
+                    }
+                ))
+                watchFolderStatusCard
+            } header: {
+                Text("監視フォルダ")
+            } footer: {
+                Text("アプリの起動時や監視の再開時にすでにある PDF は翻訳しません。サブフォルダ、翻訳済みの出力、直近の履歴と同じ内容の PDF は対象外です。")
+            }
         }
         .formStyle(.grouped)
         .padding(.vertical, 4)
     }
 
+    private var watchFolderStatusCard: some View {
+        VStack(alignment: .leading, spacing: Design.Space.s) {
+            if settings.pdfWatchFolderPath.isEmpty {
+                Text("翻訳専用のフォルダを選んでください。選択画面で新規作成もできます。")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: Design.Space.s) {
+                    Label(statusTitle, systemImage: statusIcon)
+                        .font(.system(size: Design.Font.body, weight: .semibold))
+                        .foregroundStyle(statusColor)
+                    Spacer(minLength: 0)
+                    if watchFolder.status == .watching {
+                        Text("検出 \(watchFolder.detectedCount) 件 ・ 重複除外 \(watchFolder.duplicateCount) 件")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .help("今回の監視開始からの件数です。翻訳の完了件数ではありません。")
+                    }
+                }
+                Text(Self.abbreviatingHome(settings.pdfWatchFolderPath))
+                    .font(.system(size: Design.Font.label, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(settings.pdfWatchFolderPath)
+                    .textSelection(.enabled)
+                if watchFolder.rejectedCount > 0 {
+                    Text("\(watchFolder.rejectedCount) 件を追加できませんでした。保存状態やパスワードの有無を確認し、「今すぐ確認」で再試行してください。")
+                        .font(.system(size: Design.Font.caption))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                statusDetail
+                    .font(.system(size: Design.Font.caption))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: Design.Space.s) {
+                Button(settings.pdfWatchFolderPath.isEmpty ? "フォルダを選ぶ…" : "変更…") {
+                    chooseWatchFolder()
+                }
+                if !settings.pdfWatchFolderPath.isEmpty && !needsRetry {
+                    Button {
+                        watchFolder.openInFinder(fallbackPath: settings.pdfWatchFolderPath)
+                    } label: {
+                        Label("Finder で開く", systemImage: "folder")
+                    }
+                }
+                Spacer(minLength: 0)
+                if needsRetry {
+                    Button("再試行") {
+                        watchFolder.configure(enabled: settings.pdfWatchFolderEnabled, folderPath: settings.pdfWatchFolderPath)
+                    }
+                } else if watchFolder.status == .watching {
+                    Button {
+                        watchFolder.scanNow()
+                    } label: {
+                        Label("今すぐ確認", systemImage: "arrow.clockwise")
+                    }
+                    .help("新しい PDF を確認します。開始前の PDF は翻訳しません。")
+                    .disabled(isChecking)
+                }
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.system(size: Design.Font.label))
+    }
+
+    @ViewBuilder private var statusDetail: some View {
+        switch watchFolder.status {
+        case .permissionDenied:
+            Text("読み取り権限を確認して再試行するか、別のフォルダを選んでください。")
+        case .invalidFolder:
+            Text("移動した場合は「変更」で選び直してください。外付けドライブは接続後に再試行できます。")
+        case .stopped:
+            Text("自動翻訳をオンにすると、このフォルダの監視を開始します。")
+        case .watching:
+            switch watchFolder.scanStatus {
+            case .waiting(let count):
+                Text("\(count) 件の書き込み完了を待っています。")
+            case .incomplete(let count):
+                Text("\(count) 件を読み取れませんでした。保存完了後に「今すぐ確認」を押してください。")
+                    .foregroundStyle(.orange)
+            case .failed:
+                Text("フォルダを読み取れません。接続とアクセス権を確認してください。")
+                    .foregroundStyle(.orange)
+            case .finished(let date):
+                HStack(spacing: Design.Space.s) {
+                    Text("最終確認 \(date, style: .time)")
+                        .fixedSize()
+                    if let name = watchFolder.lastDetectedFileName {
+                        Text("直近の検出：\(name)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            case .idle, .checking:
+                Text("新しい PDF を確認しています…")
+            }
+        case .starting, .missingFolder:
+            EmptyView()
+        }
+    }
+
+    private var needsRetry: Bool {
+        watchFolder.status == .permissionDenied || watchFolder.status == .invalidFolder
+    }
+
+    private var isChecking: Bool {
+        switch watchFolder.scanStatus {
+        case .idle, .checking, .waiting: true
+        default: false
+        }
+    }
+
+    private var statusColor: Color {
+        if needsRetry { return .orange }
+        return watchFolder.status == .watching ? .accentColor : .secondary
+    }
+
+    private var statusIcon: String {
+        if needsRetry { return "exclamationmark.triangle" }
+        return watchFolder.status == .watching ? "folder.fill" : "folder"
+    }
+
+    private var statusTitle: String {
+        switch watchFolder.status {
+        case .starting: "監視を準備中…"
+        case .watching: "監視中"
+        case .stopped: "停止中"
+        case .missingFolder: "フォルダ未選択"
+        case .invalidFolder: "フォルダを開けません"
+        case .permissionDenied: "アクセス権がありません"
+        }
+    }
+
     private var outputFolderText: String {
-        settings.pdfOutputFolder.isEmpty ? "まだ選んでいません" : settings.pdfOutputFolder
+        settings.pdfOutputFolder.isEmpty ? "まだ選んでいません" : Self.abbreviatingHome(settings.pdfOutputFolder)
+    }
+
+    private static func abbreviatingHome(_ path: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
     }
 
     private func chooseOutputFolder() {
@@ -321,6 +486,20 @@ private struct PDFSettingsTab: View {
         if panel.runModal() == .OK, let url = panel.url {
             settings.pdfOutputFolder = url.path
         }
+    }
+
+    @discardableResult
+    private func chooseWatchFolder() -> Bool {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "自動翻訳する PDF だけを入れる専用フォルダを選んでください。"
+        panel.prompt = "選ぶ"
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        settings.pdfWatchFolderPath = url.path
+        return true
     }
 }
 
@@ -374,6 +553,14 @@ private struct OverlaySettingsTab: View {
                 Text("重ねる文字")
             } footer: {
                 Text("訳は元の文字の位置に重ねて出ます。小さすぎる文字は訳しません。")
+            }
+
+            Section {
+                Toggle("既定でライブ追従を有効にする", isOn: $settings.overlayLiveFollowDefault)
+            } header: {
+                Text("ライブ追従")
+            } footer: {
+                Text("オンにすると、画面翻訳を開いたときからスクロールに合わせて訳文を自動で追従します。オーバーレイ表示中は L キーでも切り替えられます。")
             }
         }
         .formStyle(.grouped)

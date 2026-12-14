@@ -11,6 +11,9 @@ struct OverlayBlock: Identifiable, Sendable {
     /// Where the block sits in the overlay window, AppKit coordinates (origin
     /// at the window's bottom left).
     let frame: CGRect
+    /// The original OCR bounding box in captured image pixels (top-left origin),
+    /// used for cross-frame matching in live-follow mode.
+    let pixelRect: CGRect
     /// One original line's height in the window's points (the block is
     /// several lines tall, so its frame cannot stand in for this). Measured
     /// from the picture's ink, not from Vision's box (`TextInk`), because the
@@ -67,16 +70,34 @@ final class OverlayModel {
     var phase: Phase = .idle
     var translationFailure: TranslationCoordinator.TranslationFailure?
     var blocks: [OverlayBlock] = []
-    /// Where the window claims clicks: the blocks and the bottom band.
+    /// Where the window claims clicks: the blocks, bottom band and live capsule.
     var hitRects: [CGRect] = []
+    /// Control-only hit rects (bottom band + top live capsule) used to toggle
+    /// native WindowServer pass-through while scrolling in live-follow mode.
+    var controlHitRects: [CGRect] = []
     /// True while ⌥ is held, so the source shows instead of the translation.
     var optionDown = false
     /// Toggled by the band's 「原文を表示」 item.
     var showSource = false
+    /// Whether scroll-following live screen translation is active.
+    var isLiveFollowEnabled = false
+    /// Temporarily suspends live recaptures without leaving live mode.
+    var isLivePaused = false
+    /// True while a debounced live recapture and OCR diff is running.
+    var isLiveUpdating = false
+    /// Wheel input invalidated the positions. Keep the blocks for matching
+    /// but do not paint or hit-test them until a capture confirms placement.
+    var isLiveFrameUnverified = false
+    /// The latest live refresh failed; polling is still active.
+    var isLiveRefreshWaitingToRetry = false
+    /// False for static demo images or permission screens where live recapture
+    /// is unavailable.
+    var canUseLiveFollow = true
     /// The window's size in points, so a block's SwiftUI offset can be worked
     /// out from its AppKit rect.
     var windowHeight: CGFloat = 0
     var windowWidth: CGFloat = 0
+    var screenSafeTopInset: CGFloat = 0
     /// The small 「コピーしました」 note.
     var toast: String?
     /// Demo only (`--demo-image`): the picture the blocks were read from, drawn
@@ -87,7 +108,7 @@ final class OverlayModel {
     var backdropScale: CGFloat = 1
 
     /// The band sits in the same place the controller reports to the window.
-    static let bandSize = CGSize(width: 400, height: 44)
+    static let bandSize = CGSize(width: 536, height: 44)
     static let bandInset: CGFloat = 24
     /// How much room is left between a block that grew to the right and the
     /// block it grew towards (SPEC 4.6 の 3).
@@ -102,6 +123,13 @@ final class OverlayModel {
         )
     }
 
+    var liveBadgeRect: CGRect {
+        OverlayGeometry.liveBadgeRect(
+            windowSize: CGSize(width: windowWidth, height: windowHeight),
+            safeTopInset: screenSafeTopInset
+        )
+    }
+
     /// How many blocks have a translation yet, for the log.
     var translatedCount: Int { blocks.filter(\.hasTranslation).count }
 
@@ -109,8 +137,15 @@ final class OverlayModel {
         blocks = []
         translationFailure = nil
         hitRects = []
+        controlHitRects = []
         toast = nil
         showSource = false
+        isLiveFollowEnabled = false
+        isLivePaused = false
+        isLiveUpdating = false
+        isLiveFrameUnverified = false
+        isLiveRefreshWaitingToRetry = false
+        canUseLiveFollow = true
         backdrop = nil
         backdropScale = 1
     }

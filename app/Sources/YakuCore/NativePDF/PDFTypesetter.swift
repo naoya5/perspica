@@ -79,18 +79,26 @@ public enum PDFTypesetter {
     /// Lays out and draws the text into `context`. Inline objects are not drawn; the caller draws
     /// them at `inlinePlacements`.
     public static func draw(_ input: PDFTypesetInput, in context: CGContext) -> PDFTypesetResult {
+        draw(input, in: [context])
+    }
+
+    /// The mono page and the right side of the spread have the same layout.
+    /// Reuse the Core Text frame rather than repeating the font-size search.
+    static func draw(_ input: PDFTypesetInput, in contexts: [CGContext]) -> PDFTypesetResult {
         let solved = solve(input)
-        let textMatrix = context.textMatrix
-        context.saveGState()
-        context.textMatrix = .identity
-        context.setFillColor(CGColor(gray: 0, alpha: 1))
-        // A paragraph may not paint over its neighbours, so even the overflow case stays
-        // inside the area the caller allowed.
-        context.clip(to: input.maxBox)
-        CTFrameDraw(solved.layout.frame, context)
-        context.restoreGState()
-        // Quartz keeps the text matrix outside the graphics state, so restore it by hand.
-        context.textMatrix = textMatrix
+        for context in contexts {
+            let textMatrix = context.textMatrix
+            context.saveGState()
+            context.textMatrix = .identity
+            context.setFillColor(CGColor(gray: 0, alpha: 1))
+            // A paragraph may not paint over its neighbours, so even the overflow case stays
+            // inside the area the caller allowed.
+            context.clip(to: input.maxBox)
+            CTFrameDraw(solved.layout.frame, context)
+            context.restoreGState()
+            // Quartz keeps the text matrix outside the graphics state, so restore it by hand.
+            context.textMatrix = textMatrix
+        }
         return solved.result
     }
 }

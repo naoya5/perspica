@@ -61,6 +61,7 @@ struct YakuApp: App {
                 model: delegate.managerModel,
                 coordinator: delegate.coordinator,
                 pdf: delegate.pdfQueue,
+                watchFolder: delegate.watchFolder,
                 state: SettingsState.shared
             )
         }

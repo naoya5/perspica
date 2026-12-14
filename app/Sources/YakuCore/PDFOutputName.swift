@@ -6,14 +6,18 @@ import Foundation
 /// `attention.ja.pdf` and `attention.ja.対訳.pdf` next to the source, and adds
 /// ` (2)` when the name is already taken.
 public enum PDFOutputName {
+    // Share the naming contract with the watch-folder loop guard.
+    package static let monoStemSuffix = ".ja"
+    package static let dualStemSuffix = ".ja.対訳"
+
     /// `<元の名前>.ja.pdf`
     public static func mono(forInput fileName: String) -> String {
-        stem(fileName) + ".ja.pdf"
+        stem(fileName) + monoStemSuffix + ".pdf"
     }
 
     /// `<元の名前>.ja.対訳.pdf`
     public static func dual(forInput fileName: String) -> String {
-        stem(fileName) + ".ja.対訳.pdf"
+        stem(fileName) + dualStemSuffix + ".pdf"
     }
 
     /// Inserts ` (2)`, ` (3)`… before the extension until `exists` says the

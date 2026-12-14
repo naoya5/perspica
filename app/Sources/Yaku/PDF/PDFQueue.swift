@@ -106,11 +106,18 @@ final class PDFQueue {
             return .rejected(message)
 
         case .accepted(let accepted):
-            let job = makeJob(from: accepted, pages: pages)
-            AppLog.write("pdf: queued \(job.fileName) pages=\(job.pageCount)")
-            startNextIfIdle()
-            return .accepted(job)
+            return .accepted(enqueueValidated(accepted, pages: pages))
         }
+    }
+
+    /// A watched PDF was already validated off the main actor, before dedup
+    /// history was committed. Share the normal queue path without opening it twice.
+    @discardableResult
+    func enqueueValidated(_ accepted: PDFIntake.Accepted, pages: String? = nil) -> PDFJob {
+        let job = makeJob(from: accepted, pages: pages)
+        AppLog.content("pdf: queued \(job.fileName) pages=\(job.pageCount)")
+        startNextIfIdle()
+        return job
     }
 
     private func makeJob(from accepted: PDFIntake.Accepted, pages: String?) -> PDFJob {

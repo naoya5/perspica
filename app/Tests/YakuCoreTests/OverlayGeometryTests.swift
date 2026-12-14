@@ -5,6 +5,18 @@ import Testing
 
 @Suite("Overlay event and widening geometry")
 struct OverlayGeometryTests {
+    @Test("Live capsule and its padded hit area sit below the notch")
+    func liveBadgeAvoidsNotch() {
+        let window = CGSize(width: 1470, height: 956)
+        let flat = OverlayGeometry.liveBadgeRect(windowSize: window, safeTopInset: 0)
+        let notched = OverlayGeometry.liveBadgeRect(windowSize: window, safeTopInset: 32)
+        #expect(flat.maxY == window.height - 16)
+        #expect(notched.maxY == window.height - 32 - 16)
+        #expect(notched.midX == window.width / 2)
+        #expect(notched.size == flat.size)
+        #expect(notched.insetBy(dx: -10, dy: -10).maxY <= window.height - 32)
+    }
+
     @Test("right-hand columns use a relative width bounded by the neighbor")
     func rightColumn() {
         let frame = CGRect(x: 700, y: 200, width: 90, height: 20)

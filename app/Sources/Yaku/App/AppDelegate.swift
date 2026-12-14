@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var coordinator = TranslationCoordinator(engine: engine, store: store)
     lazy var managerModel = ManagerModel(store: store, engine: engine)
     lazy var pdfQueue = PDFQueue(store: store, engine: engine)
+    let watchFolder = PDFWatchFolder()
 
     private lazy var hud = HUDController(coordinator: coordinator)
     private lazy var overlay = OverlayController(engine: engine, store: store, coordinator: coordinator)
@@ -209,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.removeObserver(observer)
             screenObserver = nil
         }
+        watchFolder.stop()
         pdfQueue.stopSynchronously()
         engine.stopSynchronously()
     }
@@ -908,6 +910,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let notchEnabled = !demoHidesPanel && (forced || AppSettings.shared.useNotch)
         controller.setUp(enabled: notchEnabled, force: forced)
         observeNotchSetting()
+
+        watchFolder.onPDFDetected = { [weak self] accepted in
+            self?.pdfQueue.enqueueValidated(accepted)
+        }
+        applyWatchFolderSettings()
+        observeWatchFolderSettings()
+    }
+
+    private func applyWatchFolderSettings() {
+        let settings = AppSettings.shared
+        watchFolder.configure(
+            enabled: settings.pdfWatchFolderEnabled,
+            folderPath: settings.pdfWatchFolderPath
+        )
+    }
+
+    private func observeWatchFolderSettings() {
+        withObservationTracking {
+            _ = AppSettings.shared.pdfWatchFolderEnabled
+            _ = AppSettings.shared.pdfWatchFolderPath
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.applyWatchFolderSettings()
+                self.observeWatchFolderSettings()
+            }
+        }
     }
 
     private func observeNotchSetting() {

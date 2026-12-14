@@ -46,6 +46,71 @@ import Testing
         print("native pdf fake run: \(mono.path) paragraphs=\(result.paragraphs)")
     }
 
+    /// Crop marks outside one half must never appear in the other. Links on
+    /// each side should open its own destination, even across different widths.
+    @Test func sideBySideClipsBothHalvesAndKeepsNavigation() async throws {
+        let dir = try Self.outputDirectory().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.pdf")
+        let mono = dir.appendingPathComponent("mono.pdf")
+        let dual = dir.appendingPathComponent("dual.pdf")
+        var media = CGRect(x: 0, y: 0, width: 420, height: 300)
+        var crop = CGRect(x: 40, y: 0, width: 340, height: 300)
+        let info = [kCGPDFContextTitle: "Navigation"] as CFDictionary
+        let context = try #require(CGContext(source as CFURL, mediaBox: &media, info))
+        context.beginPDFPage([kCGPDFContextCropBox: Data(bytes: &crop, count: MemoryLayout<CGRect>.size)] as CFDictionary)
+        context.setFillColor(gray: 0, alpha: 1)
+        context.fill(CGRect(x: 380, y: 0, width: 40, height: 300))
+        context.fill(CGRect(x: 0, y: 0, width: 40, height: 300))
+        let text = NSAttributedString(string: "This sentence links to the next page.", attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 12, nil),
+        ])
+        context.textPosition = CGPoint(x: 64, y: 220)
+        CTLineDraw(CTLineCreateWithAttributedString(text), context)
+        context.setDestination("next" as CFString, for: CGRect(x: 64, y: 214, width: 200, height: 16))
+        let url = try #require(URL(string: "https://example.com/paper"))
+        context.setURL(url as CFURL, for: CGRect(x: 360, y: 140, width: 40, height: 12))
+        context.endPDFPage()
+        // A target below the visible crop must not scroll either pane off the sheet.
+        var targetCrop = CGRect(x: 20, y: 40, width: 380, height: 240)
+        let targetBox = Data(bytes: &targetCrop, count: MemoryLayout<CGRect>.size)
+        context.beginPDFPage([kCGPDFContextCropBox: targetBox] as CFDictionary)
+        context.addDestination("next" as CFString, at: CGPoint(x: 70, y: 20))
+        context.endPDFPage()
+        context.closePDF()
+
+        _ = try await NativePDFTranslator.translate(input: source, monoOutput: mono, dualOutput: dual,
+                                                     translate: Self.fakeTranslate, progress: { _, _ in })
+        let doc = try #require(PDFDocument(url: dual))
+        #expect(doc.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String == "Navigation")
+        #expect(doc.pageCount == 2)
+        let page = try #require(doc.page(at: 0))
+        #expect(page.bounds(for: .mediaBox).size == CGSize(width: 680, height: 300))
+        #expect(page.string?.contains("This sentence") == true)
+        #expect(page.string?.contains("これは訳文です") == true)
+        let links = page.annotations.sorted { $0.bounds.minX < $1.bounds.minX }
+        #expect(links.count == 4)
+        let jumps = links.compactMap(\.destination)
+        #expect(jumps.map(\.point) == [CGPoint(x: 50, y: 0), CGPoint(x: 430, y: 0)])
+        #expect(jumps.allSatisfy { $0.page == doc.page(at: 1) })
+        let external = links.filter { $0.url == url }
+        #expect(external.map(\.bounds.minX) == [320, 660])
+        #expect(external.map(\.bounds.width) == [20, 20])
+
+        // Sample the two 40-pt margins at the seam, away from any text.
+        let pdf = try #require(CGPDFDocument(dual as CFURL))
+        let sheet = try #require(pdf.page(at: 1))
+        let strip = try #require(CGContext(data: nil, width: 80, height: 1, bitsPerComponent: 8, bytesPerRow: 80,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        strip.setFillColor(gray: 1, alpha: 1)
+        strip.fill(CGRect(x: 0, y: 0, width: 80, height: 1))
+        strip.translateBy(x: -300, y: -100)
+        strip.drawPDFPage(sheet)
+        let pixels = try #require(strip.data?.assumingMemoryBound(to: UInt8.self))
+        #expect((0..<80).allSatisfy { pixels[$0] == 255 })
+    }
+
     @Test func linksSurviveTranslation() async throws {
         guard FileManager.default.fileExists(atPath: Self.fixture.path) else { return }
         let source = try #require(CGPDFDocument(Self.fixture as CFURL))
@@ -217,8 +282,9 @@ import Testing
             let expectedRect = originalParagraph.bounds.applying(view.transform)
 
             let outputURL = directory.appendingPathComponent("align-\(angle).ja.pdf")
+            let dualURL = directory.appendingPathComponent("align-\(angle).dual.pdf")
             _ = try await NativePDFTranslator.translate(
-                input: inputURL, monoOutput: outputURL, dualOutput: nil,
+                input: inputURL, monoOutput: outputURL, dualOutput: dualURL,
                 translate: Self.fakeTranslate, progress: { _, _ in })
             let outPage = try #require(PDFDocument(url: outputURL)?.page(at: 0))
             let expectedSize = (angle % 180 != 0)
@@ -238,6 +304,21 @@ import Testing
             bitmap.setFillColor(gray: 1, alpha: 1)
             bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
             bitmap.drawPDFPage(outCG)
+
+            // The right pane must match the mono output even for rotated, offset crops.
+            let spread = try #require(CGPDFDocument(dualURL as CFURL)?.page(at: 1))
+            #expect(spread.getBoxRect(.mediaBox).size == CGSize(width: 2 * width, height: height))
+            let right = try #require(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0
+            ))
+            right.setFillColor(gray: 1, alpha: 1)
+            right.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            right.translateBy(x: -CGFloat(width), y: 0)
+            right.drawPDFPage(spread)
+            let data = try #require(right.data)
+            let rightPixels = UnsafeRawBufferPointer(start: data, count: width * height)
+            #expect(pixels.elementsEqual(rightPixels), "right pane at rotation \(angle)")
 
             var minX = width, maxX = -1, minY = height, maxY = -1
             for row in 0..<height {

@@ -44,15 +44,15 @@ enum ScreenOCR {
     }
 
     /// The whole-picture pass: long lines read as a whole, small text missed.
-    static func wholeLines(in image: CGImage, language: String?) async throws -> [OCRLine] {
+    static func wholeLines(in image: CGImage, language: String?, protectEdges: Bool = false) async throws -> [OCRLine] {
         let requested = visionLanguage(for: language)
         guard !OCRTiling.tiles(width: image.width, height: image.height).isEmpty else { return [] }
-        return try recognize(in: image, language: requested, offset: .zero)
+        return try recognize(in: image, language: requested, offset: .zero, protectEdges: protectEdges)
     }
 
     /// The tiled passes, merged into one set of lines. Empty when the picture is
     /// small enough to need only the whole-picture pass.
-    static func recoveredLines(in image: CGImage, language: String?) async throws -> [OCRLine] {
+    static func recoveredLines(in image: CGImage, language: String?, protectEdges: Bool = false) async throws -> [OCRLine] {
         let requested = visionLanguage(for: language)
         let tiles = OCRTiling.tiles(width: image.width, height: image.height)
         guard tiles.count > 1 else { return [] }
@@ -68,7 +68,8 @@ enum ScreenOCR {
                         let tile = tiles[index].integral.intersection(imageBounds)
                         guard !tile.isNull, tile.width >= 1, tile.height >= 1,
                               let piece = image.cropping(to: tile) else { continue }
-                        lines += try recognize(in: piece, language: requested, offset: tile.origin)
+                        lines += try recognize(in: piece, language: requested, offset: tile.origin,
+                                               protectEdges: protectEdges)
                     }
                     return lines
                 }
@@ -87,7 +88,8 @@ enum ScreenOCR {
     private static func recognize(
         in image: CGImage,
         language: String?,
-        offset: CGPoint
+        offset: CGPoint,
+        protectEdges: Bool
     ) throws -> [OCRLine] {
         try Task.checkCancellation()
         let request = VNRecognizeTextRequest()
@@ -119,15 +121,21 @@ enum ScreenOCR {
             let maxX = min(max(raw.maxX, minX), 1)
             let maxY = min(max(raw.maxY, minY), 1)
             let rect = CGRect(
-                x: minX * width + offset.x,
-                y: (1 - maxY) * height + offset.y,
+                x: minX * width,
+                y: (1 - maxY) * height,
                 width: (maxX - minX) * width,
                 height: (maxY - minY) * height
             )
             guard rect.width > 0, rect.height > 0 else { continue }
+            // For a tile, test its own edges before translating to the full
+            // image. An overlapping tile can recover the line if it sees it
+            // whole; a clipped fragment must not win the tile merge.
+            if protectEdges, OverlayOCRBoundary.isPossiblyClipped(rect, in: CGSize(width: width, height: height)) {
+                continue
+            }
             lines.append(OCRLine(
                 text: candidate.string,
-                rect: rect,
+                rect: rect.offsetBy(dx: offset.x, dy: offset.y),
                 confidence: Double(candidate.confidence)
             ))
         }

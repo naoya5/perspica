@@ -26,6 +26,7 @@ enum OverlayPickMode: String, CaseIterable, Identifiable {
 @Observable
 final class OverlayPickerModel {
     var mode: OverlayPickMode = .window
+    var liveFollow = false
     var screenSize: CGSize = .zero
     /// The mouse, window-local.
     var cursor: CGPoint = .zero

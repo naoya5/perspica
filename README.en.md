@@ -80,6 +80,10 @@ icon, the panel, the manager window or the notch, or use Finder's **Open With**.
 keeps the original layout and is saved next to the original (or in `~/Downloads` if that folder is
 not writable).
 
+- **Side-by-side PDF:** Create a second PDF with the original on the left and the translation on the right. Open it from the manager's PDF list.
+- **PDF watch folder:** Choose a dedicated inbox in **設定 > PDF** to translate PDFs added after you enable monitoring. Files already present when monitoring starts are ignored. Set a separate output folder in the same settings. Rename original files ending in `.ja.pdf` or `.ja.対訳.pdf` (including numbered variants), which are reserved for Perspica outputs.
+- **Live follow:** Turn on live follow in screen translation to reread the same area after scrolling. Old captions stay hidden until their positions are verified, and clipped text is left alone until it is visible. Switching to another app stops live follow.
+
 ## Permissions
 
 Perspica asks for a permission right before the feature that needs it. If you decline, that feature

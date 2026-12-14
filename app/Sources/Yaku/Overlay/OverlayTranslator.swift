@@ -24,7 +24,11 @@ final class OverlayTranslator {
     private let engine: EngineManager
     private let store: TranslationStore
 
-    private var workers: [Task<Void, Never>] = []
+    private var workers: [UUID: Task<Void, Never>] = [:]
+    /// Which `dedupKey` each worker is currently streaming from `llama-server`,
+    /// so off-screen blocks can cancel only their own stream without disturbing
+    /// still-visible blocks.
+    private var workerDedupKeys: [UUID: String] = [:]
     /// How many workers are between "started" and "ran out of blocks", so
     /// `extend` can top the run back up to three in flight.
     private var activeWorkers = 0
@@ -35,9 +39,15 @@ final class OverlayTranslator {
     private(set) var skippedCount = 0
     private(set) var failure: TranslationCoordinator.TranslationFailure?
 
+    private struct QueueItem {
+        let readingIndex: Int
+        let blockID: Int
+        let block: OCRBlock
+    }
+
     /// The work queue in translation priority order, carrying each block's
-    /// stable index in the overlay's model.
-    private var queue: [(index: Int, block: OCRBlock)] = []
+    /// reading-order index (for surrounding context) and stable model ID.
+    private var queue: [QueueItem] = []
     /// All block texts indexed by model block index (reading order), used to
     /// build consistent surrounding context regardless of translation priority.
     private var readingOrderTexts: [String] = []
@@ -63,6 +73,9 @@ final class OverlayTranslator {
     /// Deduplication state within the current run: identical normalized texts
     /// share one inference call and fan out immediately to all matching blocks.
     private var inFlightWaiters: [String: [Int]] = [:]
+    /// Inference has finished, but the controller may still be awaiting CoreText.
+    /// A live refresh must not enqueue the same blocks during that hand-off.
+    private var deliveringIDs = Set<Int>()
     private enum RunResult {
         case translated(String)
         case skipped
@@ -81,22 +94,39 @@ final class OverlayTranslator {
     /// Starts a run. Any run already going is cancelled first.
     /// `priorityOrder` optionally specifies the order of block indices to
     /// translate first (e.g. gaze/center-prioritized reading order).
-    func start(blocks: [OCRBlock], priorityOrder: [Int]? = nil) {
+    func start(
+        blocks: [OCRBlock],
+        blockIDs: [Int]? = nil,
+        targetIndexes: [Int]? = nil,
+        priorityOrder: [Int]? = nil
+    ) {
         cancel(notify: false)
         guard !blocks.isEmpty else {
             onFinished?(true)
             return
         }
+        let ids = (blockIDs?.count == blocks.count) ? blockIDs! : Array(blocks.indices)
+        let targetSet = targetIndexes.map(Set.init)
+
+        let baseOrder: [Int]
+        if let priorityOrder, priorityOrder.count == blocks.count {
+            baseOrder = priorityOrder
+        } else {
+            baseOrder = Array(blocks.indices)
+        }
+        let orderedTargets = baseOrder.filter { index in
+            targetSet?.contains(index) ?? true
+        }
+        guard !orderedTargets.isEmpty else {
+            onFinished?(true)
+            return
+        }
+
         generation += 1
         readingOrderTexts = blocks.map(\.text)
-
-        let order: [Int]
-        if let priorityOrder, priorityOrder.count == blocks.count {
-            order = priorityOrder
-        } else {
-            order = Array(blocks.indices)
+        queue = orderedTargets.map { index in
+            QueueItem(readingIndex: index, blockID: ids[index], block: blocks[index])
         }
-        queue = order.map { (index: $0, block: blocks[$0]) }
         cursor = 0
         remaining = queue.count
         runTotal = queue.count
@@ -126,22 +156,170 @@ final class OverlayTranslator {
         // immediately without waiting behind uncached inference calls.
         prioritizeCacheHits(from: 0)
 
-        AppLog.write("overlay: translating \(blocks.count) block(s) "
+        AppLog.write("overlay: translating \(queue.count) of \(blocks.count) block(s) "
             + "source=\(sourceLanguage ?? "?") target=\(target) "
             + "form=\(form?.rawValue ?? "-") model=\(model)")
 
         spawnWorkers(token: generation)
     }
 
+    /// Cancels queued and in-flight translations for blocks that scrolled off
+    /// screen, freeing `llama-server` slots immediately while preserving
+    /// in-flight work for blocks that remain visible.
+    func cancelBlocks(ids: Set<Int>) {
+        guard !ids.isEmpty else { return }
+
+        // 1. Compact consumed queue entries and drop pending off-screen items.
+        if cursor > 0 {
+            queue.removeFirst(min(cursor, queue.count))
+            cursor = 0
+        }
+        if !queue.isEmpty {
+            let before = queue.count
+            queue.removeAll { ids.contains($0.blockID) }
+            let dropped = before - queue.count
+            if dropped > 0 {
+                remaining = max(0, remaining - dropped)
+            }
+        }
+        for id in ids {
+            prepared.removeValue(forKey: id)
+        }
+
+        // 2. Prune off-screen waiters from active in-flight streams and cancel
+        // any stream that no longer has a single visible waiter.
+        var cancelledStreams = 0
+        for (dedupKey, waiters) in inFlightWaiters {
+            let kept = waiters.filter { !ids.contains($0) }
+            let removedCount = waiters.count - kept.count
+            guard removedCount > 0 else { continue }
+            remaining = max(0, remaining - removedCount)
+            if kept.isEmpty {
+                inFlightWaiters.removeValue(forKey: dedupKey)
+                for (workerID, activeKey) in workerDedupKeys where activeKey == dedupKey {
+                    workers[workerID]?.cancel()
+                    workers.removeValue(forKey: workerID)
+                    workerDedupKeys.removeValue(forKey: workerID)
+                    activeWorkers = max(0, activeWorkers - 1)
+                    cancelledStreams += 1
+                }
+            } else {
+                inFlightWaiters[dedupKey] = kept
+            }
+        }
+
+        if cancelledStreams > 0 {
+            AppLog.write("overlay: cancelled \(cancelledStreams) off-screen translation stream(s)")
+        }
+        if isRunning && remaining == 0 && inFlightWaiters.isEmpty && cursor >= queue.count {
+            flushRecords()
+            isRunning = false
+        }
+    }
+
+    /// Reconciles the translation queue with a new live-follow frame: cancels
+    /// off-screen blocks, preserves still-visible in-flight streams, and
+    /// enqueues only newly appeared or untranslated blocks.
+    func reconcileLiveFrame(
+        allBlocks: [OCRBlock],
+        blockIDs: [Int],
+        removedIDs: [Int],
+        targetIndexes: [Int],
+        priorityOrder: [Int]? = nil
+    ) {
+        cancelBlocks(ids: Set(removedIDs))
+
+        guard !targetIndexes.isEmpty else {
+            if !isRunning {
+                onFinished?(true)
+            }
+            return
+        }
+
+        // Skip block IDs that are already queued or actively streaming.
+        var activeIDs = deliveringIDs
+        for waiters in inFlightWaiters.values {
+            activeIDs.formUnion(waiters)
+        }
+        if cursor < queue.count {
+            for item in queue[cursor...] {
+                activeIDs.insert(item.blockID)
+            }
+        }
+
+        let filteredTargets = targetIndexes.filter { index in
+            index < blockIDs.count && !activeIDs.contains(blockIDs[index])
+        }
+        guard !filteredTargets.isEmpty else {
+            if isRunning {
+                spawnWorkers(token: generation)
+            }
+            return
+        }
+
+        if isRunning && generation > 0 {
+            if cursor > 0 {
+                queue.removeFirst(min(cursor, queue.count))
+                cursor = 0
+            }
+            // A continuous scroll may keep one run alive indefinitely.
+            if runResults.count > 256 {
+                runResults.removeAll(keepingCapacity: true)
+            }
+            if cacheHits.count > 256 {
+                let visibleKeys = Set(prepared.values.map(\.cacheKey))
+                cacheHits = cacheHits.filter { visibleKeys.contains($0.key) }
+            }
+            if pendingCache.count >= 256 || pendingHistory.count >= 256 {
+                flushRecords()
+            }
+            readingOrderTexts = allBlocks.map(\.text)
+            let baseOrder: [Int]
+            if let priorityOrder, priorityOrder.count == allBlocks.count {
+                baseOrder = priorityOrder
+            } else {
+                baseOrder = Array(allBlocks.indices)
+            }
+            let targetSet = Set(filteredTargets)
+            let ordered = baseOrder.filter { targetSet.contains($0) }
+            let added = ordered.map { index in
+                QueueItem(readingIndex: index, blockID: blockIDs[index], block: allBlocks[index])
+            }
+            let startOffset = queue.count
+            queue.append(contentsOf: added)
+            prepare(items: added)
+            prioritizeCacheHits(from: max(cursor, startOffset))
+            remaining += added.count
+            runTotal += added.count
+            AppLog.write("overlay: live frame enqueued \(added.count) new block(s)")
+            spawnWorkers(token: generation)
+        } else {
+            start(
+                blocks: allBlocks,
+                blockIDs: blockIDs,
+                targetIndexes: filteredTargets,
+                priorityOrder: priorityOrder
+            )
+        }
+    }
+
     /// Adds blocks to the run in progress: the tiled reading pass finds small
     /// text after the first blocks are already on the screen. The
     /// language, form and model of the run are kept, and `onFinished` waits for
     /// these blocks too.
-    func extend(blocks: [OCRBlock], indexes: [Int]) {
+    func extend(blocks: [OCRBlock], indexes: [Int], blockIDs: [Int]? = nil) {
         guard !blocks.isEmpty, blocks.count == indexes.count, generation > 0 else { return }
+        let ids = (blockIDs?.count == blocks.count) ? blockIDs! : indexes
+        let baseReadingIndex = readingOrderTexts.count
         readingOrderTexts.append(contentsOf: blocks.map(\.text))
         let startOffset = queue.count
-        let added = zip(indexes, blocks).map { (index: $0.0, block: $0.1) }
+        let added = blocks.enumerated().map { offset, block in
+            QueueItem(
+                readingIndex: baseReadingIndex + offset,
+                blockID: ids[offset],
+                block: block
+            )
+        }
         queue.append(contentsOf: added)
         prepare(items: added)
         prioritizeCacheHits(from: max(cursor, startOffset))
@@ -157,12 +335,12 @@ final class OverlayTranslator {
     private func prioritizeCacheHits(from start: Int) {
         guard start < queue.count else { return }
         let slice = queue[start...]
-        var cached: [(index: Int, block: OCRBlock)] = []
-        var uncached: [(index: Int, block: OCRBlock)] = []
+        var cached: [QueueItem] = []
+        var uncached: [QueueItem] = []
         cached.reserveCapacity(slice.count)
         uncached.reserveCapacity(slice.count)
         for item in slice {
-            if let prep = prepared[item.index], cacheHits[prep.cacheKey] != nil {
+            if let prep = prepared[item.blockID], cacheHits[prep.cacheKey] != nil {
                 cached.append(item)
             } else {
                 uncached.append(item)
@@ -173,21 +351,24 @@ final class OverlayTranslator {
     }
 
     private func spawnWorkers(token: Int) {
-        let wanted = min(Self.maximumConcurrent, queue.count - cursor)
-        guard wanted > activeWorkers else { return }
-        for _ in 0..<(wanted - activeWorkers) {
+        // Already-streaming workers have consumed their queue entries. Count
+        // the free slots separately so a single new item need not wait for them.
+        let additional = min(Self.maximumConcurrent - activeWorkers, queue.count - cursor)
+        guard additional > 0 else { return }
+        for _ in 0..<additional {
+            let workerID = UUID()
             activeWorkers += 1
             let task = Task { [weak self] in
                 guard let self else { return }
-                defer { self.workerStopped(token: token) }
-                while true {
+                defer { self.workerStopped(workerID: workerID, token: token) }
+                while !Task.isCancelled {
                     guard token == self.generation else { return }
                     let queueIndex = self.cursor
                     guard queueIndex < self.queue.count else { return }
                     self.cursor += 1
 
                     let item = self.queue[queueIndex]
-                    guard let prep = self.prepared[item.index] else {
+                    guard let prep = self.prepared[item.blockID] else {
                         self.markFinished(count: 1, token: token)
                         continue
                     }
@@ -196,14 +377,17 @@ final class OverlayTranslator {
                     if let existing = self.runResults[prep.dedupKey] {
                         switch existing {
                         case .translated(let text):
-                            AppLog.write("overlay: block \(item.index) dedup=reused")
-                            await self.onTranslation?(item.index, text)
+                            AppLog.write("overlay: block \(item.blockID) dedup=reused")
+                            self.deliveringIDs.insert(item.blockID)
+                            await self.onTranslation?(item.blockID, text)
+                            guard !Task.isCancelled, token == self.generation else { return }
+                            self.deliveringIDs.remove(item.blockID)
                         case .skipped:
                             self.skippedCount += 1
                         case .empty, .failed:
                             break
                         }
-                        guard token == self.generation else { return }
+                        guard !Task.isCancelled, token == self.generation else { return }
                         self.markFinished(count: 1, token: token)
                         continue
                     }
@@ -211,15 +395,16 @@ final class OverlayTranslator {
                     // 2. Coalesce with an identical in-flight request so we
                     // never run duplicate inference on llama-server.
                     if self.inFlightWaiters[prep.dedupKey] != nil {
-                        self.inFlightWaiters[prep.dedupKey]?.append(item.index)
-                        AppLog.write("overlay: block \(item.index) dedup=coalesced")
+                        self.inFlightWaiters[prep.dedupKey]?.append(item.blockID)
+                        AppLog.write("overlay: block \(item.blockID) dedup=coalesced")
                         continue
                     }
 
-                    self.inFlightWaiters[prep.dedupKey] = [item.index]
+                    self.inFlightWaiters[prep.dedupKey] = [item.blockID]
+                    self.workerDedupKeys[workerID] = prep.dedupKey
                     let result = await self.translate(
                         block: item.block,
-                        index: item.index,
+                        index: item.blockID,
                         context: prep.context,
                         sourceLanguage: self.sourceLanguage,
                         target: self.target,
@@ -227,16 +412,22 @@ final class OverlayTranslator {
                         glossary: prep.glossary,
                         cacheKey: prep.cacheKey
                     )
-                    guard token == self.generation else { return }
+                    self.workerDedupKeys.removeValue(forKey: workerID)
+                    guard !Task.isCancelled, token == self.generation else { return }
 
                     self.runResults[prep.dedupKey] = result
-                    let waiters = self.inFlightWaiters.removeValue(forKey: prep.dedupKey) ?? [item.index]
+                    guard let waiters = self.inFlightWaiters.removeValue(forKey: prep.dedupKey),
+                          !waiters.isEmpty else {
+                        continue
+                    }
 
                     switch result {
                     case .translated(let text):
+                        self.deliveringIDs.formUnion(waiters)
                         for waiterIndex in waiters {
-                            guard token == self.generation else { return }
                             await self.onTranslation?(waiterIndex, text)
+                            guard !Task.isCancelled, token == self.generation else { return }
+                            self.deliveringIDs.remove(waiterIndex)
                         }
                     case .skipped:
                         // The leader already incremented skippedCount inside `translate`.
@@ -246,11 +437,11 @@ final class OverlayTranslator {
                     case .empty, .failed:
                         break
                     }
-                    guard token == self.generation else { return }
+                    guard !Task.isCancelled, token == self.generation else { return }
                     self.markFinished(count: waiters.count, token: token)
                 }
             }
-            workers.append(task)
+            workers[workerID] = task
         }
     }
 
@@ -270,19 +461,25 @@ final class OverlayTranslator {
 
     /// A worker that ran out of blocks (or was superseded) is no longer one of
     /// the three that may be in flight.
-    private func workerStopped(token: Int) {
+    private func workerStopped(workerID: UUID, token: Int) {
+        workerDedupKeys.removeValue(forKey: workerID)
         guard token == generation else { return }
-        activeWorkers = max(0, activeWorkers - 1)
+        if workers.removeValue(forKey: workerID) != nil {
+            activeWorkers = max(0, activeWorkers - 1)
+        }
     }
 
     /// Stops every in-flight request (their connections close, which makes
     /// llama-server stop generating).
     func cancel(notify: Bool = true) {
         flushRecords()
-        guard isRunning || !workers.isEmpty else { return }
+        // Completed runs retain text and cache entries for the tiled pass.
+        // Explicit cancellation (including the start of a new run) releases them.
+        let wasActive = isRunning || !workers.isEmpty
         generation += 1
-        for task in workers { task.cancel() }
-        workers = []
+        for task in workers.values { task.cancel() }
+        workers = [:]
+        workerDedupKeys = [:]
         activeWorkers = 0
         queue = []
         readingOrderTexts = []
@@ -292,7 +489,9 @@ final class OverlayTranslator {
         cacheHits = [:]
         inFlightWaiters = [:]
         runResults = [:]
+        deliveringIDs.removeAll()
         isRunning = false
+        guard wasActive else { return }
         AppLog.write("overlay: translation cancelled")
         if notify { onFinished?(false) }
     }
@@ -429,11 +628,11 @@ final class OverlayTranslator {
         ))
     }
 
-    private func prepare(items: [(index: Int, block: OCRBlock)]) {
+    private func prepare(items: [QueueItem]) {
         var keys: [String] = []
         keys.reserveCapacity(items.count)
         for item in items {
-            let context = OverlayContext.context(forIndex: item.index, in: readingOrderTexts)
+            let context = OverlayContext.context(forIndex: item.readingIndex, in: readingOrderTexts)
             let glossary = GlossaryFilter.relevant(glossaryPairs, in: item.block.text)
             let normalized = item.block.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let glossaryTag = glossary.map { "\($0.source)=\($0.target)" }.joined(separator: "\u{1F}")
@@ -445,7 +644,7 @@ final class OverlayTranslator {
                                        targetLanguage: target, form: form, model: model),
                 dedupKey: "\(normalized)\u{1E}\(glossaryTag)"
             )
-            prepared[item.index] = value
+            prepared[item.blockID] = value
             keys.append(value.cacheKey)
         }
         cacheHits.merge(store.cachedBatch(keys: keys)) { _, new in new }

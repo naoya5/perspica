@@ -113,10 +113,8 @@ public enum NativePDFTranslator {
         }
 
         try compose(document: document, background: background, formulaSource: formulaSource,
-                    pages: Dictionary(uniqueKeysWithValues: pages.map { ($0.index, $0) }), to: monoOutput)
-        if let dualOutput, let translated = CGPDFDocument(monoOutput as CFURL) {
-            try composeDual(original: document, translated: translated, to: dualOutput)
-        }
+                    pages: Dictionary(uniqueKeysWithValues: pages.map { ($0.index, $0) }),
+                    to: monoOutput, dualOutput: dualOutput)
         progress(1, PDFStage.writing)
         let fallbacks = translations.filter { $0?.isFallback ?? false }.count
         let unchanged = translations.filter { $0 == nil }.count
@@ -570,54 +568,115 @@ public enum NativePDFTranslator {
     // MARK: - Output
 
     static func compose(document: CGPDFDocument, background: CGPDFDocument, formulaSource: CGPDFDocument?,
-                        pages: [Int: PageWork], to url: URL) throws {
-        guard let context = CGContext(url as CFURL, mediaBox: nil, documentInfo(of: document)) else {
-            throw Failure.unreadable
+                        pages: [Int: PageWork], to url: URL, dualOutput: URL?) throws {
+        let info = documentInfo(of: document)
+        guard let mono = CGContext(url as CFURL, mediaBox: nil, info) else { throw Failure.unreadable }
+        defer { mono.closePDF() }
+        let dual = try dualOutput.map { output -> CGContext in
+            guard let context = CGContext(output as CFURL, mediaBox: nil, info) else { throw Failure.unreadable }
+            return context
         }
-        // Drawing a page does not carry its outline or annotations, so both are written again.
-        // The output has the same pages in the same order, so page numbers stay valid.
-        if let outline = document.outline { CGPDFContextSetOutline(context, outline) }
-        let links = PDFLinkReader.links(in: document)
-        var destinations: [Int: [(name: String, point: CGPoint)]] = [:]
-        var destinationNames: [PDFLink.Target: String] = [:]
-        // Each output page is the source page as a viewer shows it: its crop box,
-        // turned by its /Rotate. Translations are drawn in the source page's space
-        // through the same transform, and links are moved with it.
-        let views = (0..<document.numberOfPages).map { document.page(at: $0 + 1).map(PageView.init) }
-        for case .page(let target, let point) in links.values.joined().map(\.target)
-        where destinationNames[.page(target, point)] == nil {
-            let name = "perspica-\(target)-\(destinations[target, default: []].count)"
-            destinationNames[.page(target, point)] = name
-            destinations[target, default: []].append((name, point))
+        defer { dual?.closePDF() }
+
+        // Draw each solved paragraph into both outputs, without re-opening and
+        // decoding the mono PDF. Both contexts use source coordinates for text.
+        let outputs = [mono, dual].compactMap { $0 }
+        if let outline = document.outline {
+            for context in outputs { CGPDFContextSetOutline(context, outline) }
         }
+        let navigation = Navigation(document)
         for index in 0..<document.numberOfPages {
-            guard let page = background.page(at: index + 1), let view = views[index] else { continue }
-            var mediaBox = CGRect(origin: .zero, size: view.size)
-            let info = [kCGPDFContextMediaBox as String: Data(bytes: &mediaBox, count: MemoryLayout<CGRect>.size)]
-            context.beginPDFPage(info as CFDictionary)
-            context.saveGState()
-            context.concatenate(view.transform)
-            context.drawPDFPage(page)
+            try Task.checkCancellation()
+            guard let original = document.page(at: index + 1),
+                  let page = background.page(at: index + 1) else { throw Failure.unreadable }
+            let view = PageView(original)
+            let pane = CGRect(origin: .zero, size: view.size)
+            beginPage(mono, size: view.size)
+            if let dual {
+                beginPage(dual, size: CGSize(width: 2 * pane.width, height: pane.height))
+                dual.saveGState()
+                // A drawing transform alone does not clip marks outside the crop box.
+                dual.clip(to: pane)
+                dual.concatenate(view.transform)
+                dual.drawPDFPage(original)
+                dual.restoreGState()
+            }
+            for context in outputs {
+                context.saveGState()
+                if context === dual {
+                    context.translateBy(x: pane.width, y: 0)
+                    context.clip(to: pane)
+                }
+                context.concatenate(view.transform)
+                context.drawPDFPage(page)
+            }
             if let work = pages[index] {
-                let formulaPage = formulaSource?.page(at: index + 1)
-                drawTranslations(work, formulaPage: formulaPage, in: context)
+                drawTranslations(work, formulaPage: formulaSource?.page(at: index + 1), in: outputs)
             }
-            context.restoreGState()
+            for context in outputs {
+                context.restoreGState()
+                navigation.write(index, view: view, in: context, isSpread: context === dual)
+                context.endPDFPage()
+            }
+        }
+    }
+
+    private static func beginPage(_ context: CGContext, size: CGSize) {
+        var box = CGRect(origin: .zero, size: size)
+        let info = [kCGPDFContextMediaBox as String: Data(bytes: &box, count: MemoryLayout<CGRect>.size)]
+        context.beginPDFPage(info as CFDictionary)
+    }
+
+    /// Drawing a page drops annotations. Index destinations once and give the
+    /// right half its own anchors so a citation stays on the reader's side.
+    private struct Navigation {
+        let links: [Int: [PDFLink]]
+        var destinations: [Int: [(name: String, point: CGPoint)]] = [:]
+        var names: [PDFLink.Target: String] = [:]
+
+        init(_ document: CGPDFDocument) {
+            links = PDFLinkReader.links(in: document)
+            for link in links.values.joined() {
+                guard case .page(let target, let point) = link.target, names[link.target] == nil else { continue }
+                let name = "perspica-\(target)-\(destinations[target, default: []].count)"
+                names[link.target] = name
+                destinations[target, default: []].append((name, point))
+            }
+        }
+
+        func write(_ index: Int, view: PageView, in context: CGContext, isSpread: Bool) {
+            let pane = CGRect(origin: .zero, size: view.size)
             for destination in destinations[index] ?? [] {
-                context.addDestination(destination.name as CFString, at: destination.point.applying(view.transform))
-            }
-            for link in links[index] ?? [] {
-                let rect = link.rect.applying(view.transform)
-                switch link.target {
-                case .url(let target):
-                    context.setURL(target as CFURL, for: rect)
-                case .page:
-                    if let name = destinationNames[link.target] { context.setDestination(name as CFString, for: rect) }
+                var point = destination.point.applying(view.transform)
+                // An offset crop can put a destination outside the visible
+                // page. Clamp both axes before shifting the right anchor.
+                if isSpread {
+                    point.x = min(max(point.x, 0), pane.width)
+                    point.y = min(max(point.y, 0), pane.height)
+                }
+                context.addDestination(destination.name as CFString, at: point)
+                if isSpread {
+                    point.x += pane.width
+                    context.addDestination("right-\(destination.name)" as CFString, at: point)
                 }
             }
-            context.endPDFPage()
+            for link in links[index] ?? [] {
+                let transformed = link.rect.applying(view.transform)
+                let rect = isSpread ? transformed.intersection(pane) : transformed
+                guard !rect.isEmpty else { continue }
+                switch link.target {
+                case .url(let url):
+                    context.setURL(url as CFURL, for: rect)
+                    if isSpread { context.setURL(url as CFURL, for: rect.offsetBy(dx: pane.width, dy: 0)) }
+                case .page:
+                    guard let name = names[link.target] else { continue }
+                    context.setDestination(name as CFString, for: rect)
+                    if isSpread {
+                        context.setDestination("right-\(name)" as CFString, for: rect.offsetBy(dx: pane.width, dy: 0))
+                    }
+                }
+            }
         }
-        context.closePDF()
     }
 
     /// How a viewer shows a page: the crop box, rotated by /Rotate, placed at the origin.
@@ -634,7 +693,7 @@ public enum NativePDFTranslator {
         }
     }
 
-    static func drawTranslations(_ work: PageWork, formulaPage: CGPDFPage?, in context: CGContext) {
+    static func drawTranslations(_ work: PageWork, formulaPage: CGPDFPage?, in contexts: [CGContext]) {
         // Every inline formula on the page, at its place in the source.
         let formulaBoxes: [(bounds: CGRect, baseline: CGFloat)] = work.pieces.values.flatMap(\.formulas)
             .compactMap { segment in
@@ -666,12 +725,11 @@ public enum NativePDFTranslator {
                 color: dominantColor(of: paragraph, in: work.page),
                 firstLineIndent: (paragraph.lineBounds.first?.minX ?? paragraph.bounds.minX) - paragraph.bounds.minX
             )
-            let result = PDFTypesetter.draw(input, in: context)
+            let result = PDFTypesetter.draw(input, in: contexts)
             guard let formulaPage else { continue }
             for (number, placement) in result.inlinePlacements {
                 guard number < translated.formulas.count,
                       case .formula(_, let bounds, let baseline) = translated.formulas[number] else { continue }
-                context.saveGState()
                 // A tall formula's box (a ∑ with its limits) can reach over an inline
                 // formula on the line above, which the formula copy still draws. That
                 // part of the box is left out, or the neighbour would be drawn twice.
@@ -685,14 +743,17 @@ public enum NativePDFTranslator {
                     return overlap
                 }
                 let neighbours = mergedRects(overlaps)
-                context.addRect(placement)
-                for neighbour in neighbours {
-                    context.addRect(neighbour.offsetBy(dx: offset.x, dy: offset.y))
+                for context in contexts {
+                    context.saveGState()
+                    context.addRect(placement)
+                    for neighbour in neighbours {
+                        context.addRect(neighbour.offsetBy(dx: offset.x, dy: offset.y))
+                    }
+                    context.clip(using: .evenOdd)
+                    context.translateBy(x: offset.x, y: offset.y)
+                    context.drawPDFPage(formulaPage)
+                    context.restoreGState()
                 }
-                context.clip(using: .evenOdd)
-                context.translateBy(x: offset.x, y: offset.y)
-                context.drawPDFPage(formulaPage)
-                context.restoreGState()
             }
         }
     }
@@ -785,30 +846,5 @@ public enum NativePDFTranslator {
         let rightAligned = (maxRight - minRight) <= 2.0
         let raggedLeft = (maxLeft - minLeft) > 1.5 * max(paragraph.fontSize, 1)
         return rightAligned && raggedLeft && paragraph.bounds.midX > pageBox.midX
-    }
-
-    /// Original on the left, translation on the right, on one wide page.
-    static func composeDual(original: CGPDFDocument, translated: CGPDFDocument, to url: URL) throws {
-        guard let context = CGContext(url as CFURL, mediaBox: nil, nil) else { throw Failure.unreadable }
-        for index in 1...max(original.numberOfPages, 1) {
-            guard let left = original.page(at: index), let right = translated.page(at: index) else { continue }
-            let leftView = PageView(left)
-            let rightView = PageView(right)
-            var mediaBox = CGRect(x: 0, y: 0, width: leftView.size.width + rightView.size.width,
-                                  height: max(leftView.size.height, rightView.size.height))
-            let info = [kCGPDFContextMediaBox as String: Data(bytes: &mediaBox, count: MemoryLayout<CGRect>.size)]
-            context.beginPDFPage(info as CFDictionary)
-            context.saveGState()
-            context.concatenate(leftView.transform)
-            context.drawPDFPage(left)
-            context.restoreGState()
-            context.saveGState()
-            context.translateBy(x: leftView.size.width, y: 0)
-            context.concatenate(rightView.transform)
-            context.drawPDFPage(right)
-            context.restoreGState()
-            context.endPDFPage()
-        }
-        context.closePDF()
     }
 }
