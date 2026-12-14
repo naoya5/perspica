@@ -648,9 +648,12 @@ public enum NativePDFTranslator {
             let pane = CGRect(origin: .zero, size: view.size)
             for destination in destinations[index] ?? [] {
                 var point = destination.point.applying(view.transform)
-                // A /Fit destination can map to a negative x for an offset
-                // crop. Keep it in this pane before shifting the right anchor.
-                if isSpread { point.x = min(max(point.x, 0), pane.width) }
+                // An offset crop can put a destination outside the visible
+                // page. Clamp both axes before shifting the right anchor.
+                if isSpread {
+                    point.x = min(max(point.x, 0), pane.width)
+                    point.y = min(max(point.y, 0), pane.height)
+                }
                 context.addDestination(destination.name as CFString, at: point)
                 if isSpread {
                     point.x += pane.width

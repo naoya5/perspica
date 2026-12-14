@@ -72,8 +72,11 @@ import Testing
         let url = try #require(URL(string: "https://example.com/paper"))
         context.setURL(url as CFURL, for: CGRect(x: 360, y: 140, width: 40, height: 12))
         context.endPDFPage()
-        context.beginPDFPage(nil)
-        context.addDestination("next" as CFString, at: CGPoint(x: 70, y: 240))
+        // A target below the visible crop must not scroll either pane off the sheet.
+        var targetCrop = CGRect(x: 20, y: 40, width: 380, height: 240)
+        let targetBox = Data(bytes: &targetCrop, count: MemoryLayout<CGRect>.size)
+        context.beginPDFPage([kCGPDFContextCropBox: targetBox] as CFDictionary)
+        context.addDestination("next" as CFString, at: CGPoint(x: 70, y: 20))
         context.endPDFPage()
         context.closePDF()
 
@@ -89,7 +92,7 @@ import Testing
         let links = page.annotations.sorted { $0.bounds.minX < $1.bounds.minX }
         #expect(links.count == 4)
         let jumps = links.compactMap(\.destination)
-        #expect(jumps.map(\.point.x) == [70, 490])
+        #expect(jumps.map(\.point) == [CGPoint(x: 50, y: 0), CGPoint(x: 430, y: 0)])
         #expect(jumps.allSatisfy { $0.page == doc.page(at: 1) })
         let external = links.filter { $0.url == url }
         #expect(external.map(\.bounds.minX) == [320, 660])
