@@ -81,17 +81,6 @@ public struct WatchFolderFilter: Sendable {
     )
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
-    private static let knownLanguageCodes: Set<String> = {
-        var codes = Set(LanguageCatalog.all.map { $0.code.lowercased() })
-        codes.insert("zh")
-        return codes
-    }()
-
-    /// Output variant suffixes emitted by Perspica (mono, dual, layered, bilingual).
-    private static let outputVariantSuffixes: Set<String> = [
-        "対訳", "dual", "レイヤー", "layered", "bilingual",
-    ]
-
     /// Extensions created by browsers and download managers while a file is in flight.
     private static let temporaryExtensions: Set<String> = [
         "download", "crdownload", "part", "tmp", "temp", "partial", "opdownload", "filepart",
@@ -345,29 +334,15 @@ public struct WatchFolderFilter: Sendable {
         return false
     }
 
-    /// True when `fileName` looks like a PDF written by Perspica itself
-    /// (`*.ja.pdf`, `*.en.pdf`, `*.対訳.pdf`, `*.ja.対訳 (2).pdf`, `*.dual.pdf`,
-    /// `*.ja.レイヤー.pdf`, `*.layered.pdf`, `*.bilingual.pdf`, etc.).
+    /// True for the actual mono and dual output names, including their numeric
+    /// collision variants. A source with the same naming pattern is ambiguous;
+    /// exclude it so outputs never feed back into the watch folder.
     public static func isPerspicaOutput(fileName: String) -> Bool {
         let name = basenameSlice(of: fileName)
         guard hasPDFExtensionUTF8(name) else { return false }
-
-        var stem = String(name.dropLast(4))
-        stem = strippingDuplicateCounter(from: stem)
-
-        let parts = stem.split(separator: ".", omittingEmptySubsequences: false)
-        // Require a non-empty base name before the suffix so a file literally
-        // named `ja.pdf` or `dual.pdf` is not mistaken for a translated output.
-        guard parts.count >= 2, !parts[0].isEmpty else { return false }
-
-        let lastSuffix = parts[parts.count - 1].lowercased()
-        if outputVariantSuffixes.contains(lastSuffix) {
-            return true
-        }
-        if knownLanguageCodes.contains(lastSuffix) {
-            return true
-        }
-        return false
+        let stem = strippingDuplicateCounter(from: name.dropLast(4)).lowercased()
+        return (stem.count > PDFOutputName.monoStemSuffix.count && stem.hasSuffix(PDFOutputName.monoStemSuffix))
+            || (stem.count > PDFOutputName.dualStemSuffix.count && stem.hasSuffix(PDFOutputName.dualStemSuffix))
     }
 
     /// True when `fileName` is a regular candidate PDF that should be considered
@@ -388,24 +363,17 @@ public struct WatchFolderFilter: Sendable {
         return true
     }
 
-    /// Strips a trailing ` (N)` duplicate counter inserted by `PDFOutputName.unique`
-    /// or Finder (e.g., `paper.ja (2)` -> `paper.ja`).
-    private static func strippingDuplicateCounter(from stem: String) -> String {
+    /// Strip only a collision index the writer can produce (2, 3, …).
+    private static func strippingDuplicateCounter(from stem: Substring) -> Substring {
         guard stem.hasSuffix(")"),
               let open = stem.lastIndex(of: "("),
-              open > stem.startIndex else {
-            return stem
-        }
+              open > stem.startIndex else { return stem }
         let beforeOpen = stem.index(before: open)
         guard stem[beforeOpen] == " " else { return stem }
-        let digitsStart = stem.index(after: open)
-        let digitsEnd = stem.index(before: stem.endIndex)
-        guard digitsStart < digitsEnd else { return stem }
-        let digits = stem[digitsStart..<digitsEnd]
-        guard digits.allSatisfy(\.isASCII), digits.allSatisfy(\.isNumber) else {
-            return stem
-        }
-        return String(stem[..<beforeOpen])
+        let digits = stem[stem.index(after: open)..<stem.index(before: stem.endIndex)]
+        guard digits.first != "0", digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let counter = Int(digits), counter >= 2 else { return stem }
+        return stem[..<beforeOpen]
     }
 
     // MARK: - Persistence (bounded LRU)

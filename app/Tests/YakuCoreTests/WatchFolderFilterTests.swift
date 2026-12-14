@@ -220,30 +220,31 @@ struct WatchFolderFilterTests {
         #expect(filter.evaluate(path: finalPath, fileName: "spec.pdf", byteSize: 8192, modificationTime: 100.0, contentHash: "aaa111") == .enqueue)
     }
 
-    @Test("excludes Perspica translated, dual, and layered outputs to prevent infinite loops")
+    @Test("Excludes Perspica's actual mono and dual outputs, including collisions")
     func excludesPerspicaOutputs() {
-        let outputs = [
-            "attention.ja.pdf",
-            "attention.en.pdf",
-            "attention.zh-hans.pdf",
-            "attention.fr.pdf",
-            "attention.対訳.pdf",
-            "attention.ja.対訳.pdf",
-            "attention.en.dual.pdf",
-            "attention.dual.pdf",
-            "attention.ja.レイヤー.pdf",
-            "attention.レイヤー.pdf",
-            "attention.layered.pdf",
-            "attention.ja.layered (2).pdf",
-            "attention.bilingual.pdf",
-            "attention.ja (2).pdf",
-            "attention.ja.対訳 (3).pdf",
-            "attention.EN (12).PDF",
-            "/tmp/watch/paper.ja.pdf",
-        ]
-        for fileName in outputs {
-            #expect(WatchFolderFilter.isPerspicaOutput(fileName: fileName), "Expected output exclusion for \(fileName)")
-            #expect(!WatchFolderFilter.isEligibleFileName(fileName), "Expected ineligible for \(fileName)")
+        let source = "attention.en.pdf"
+        let mono = PDFOutputName.mono(forInput: source)
+        let dual = PDFOutputName.dual(forInput: source)
+        let monoCollision = PDFOutputName.unique(preferred: mono) { $0 == mono }
+        let dualCollision = PDFOutputName.unique(preferred: dual) { $0 == dual || $0.hasSuffix("(2).pdf") }
+        for output in [mono, dual, monoCollision, dualCollision, "/tmp/watch/\(mono)", mono.uppercased()] {
+            #expect(WatchFolderFilter.isPerspicaOutput(fileName: output))
+            #expect(!WatchFolderFilter.isEligibleFileName(output))
+        }
+    }
+
+    @Test("Language-tagged source PDFs remain eligible unless they have an actual output suffix")
+    func acceptsLanguageTaggedSources() {
+        for name in [
+            "paper.en.pdf", "report.fr.pdf", "manual.zh-hans.PDF", "chapter.EN (12).PDF",
+            "source.対訳.pdf", "original.dual.pdf", "book.ja.layered.pdf", "paper.ja (1).pdf",
+            "paper.ja (02).pdf"
+        ] {
+            #expect(!WatchFolderFilter.isPerspicaOutput(fileName: name))
+            var filter = WatchFolderFilter()
+            let path = "/tmp/watch/\(name)"
+            #expect(filter.evaluate(path: path, fileName: name, byteSize: 1024) == .waitForStability)
+            #expect(filter.evaluate(path: path, fileName: name, byteSize: 1024) == .enqueue)
         }
     }
 

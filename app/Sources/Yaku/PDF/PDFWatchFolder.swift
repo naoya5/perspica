@@ -224,9 +224,18 @@ private final class DirectoryWatcher: @unchecked Sendable {
             return .failed
         }
 
+        // The configured path must still resolve to the vnode we opened.
+        guard watchedDirectoryMatches(fd) else {
+            close(fd)
+            return .failed
+        }
         guard let initialEntries = Self.scanVisibleRegularFiles(in: directoryURL) else {
             close(fd)
             return FileManager.default.isReadableFile(atPath: directoryURL.path) ? .failed : .permissionDenied
+        }
+        guard watchedDirectoryMatches(fd) else {
+            close(fd)
+            return .failed
         }
         filter.seedScan(initialEntries)
 
@@ -244,12 +253,7 @@ private final class DirectoryWatcher: @unchecked Sendable {
             guard let self, !self.isStopped else { return }
             guard let flags = self.source?.data else { return }
             if !flags.isDisjoint(with: [.delete, .rename, .revoke]) {
-                self.isStopped = true
-                self.scanWorkItem?.cancel()
-                self.scanWorkItem = nil
-                self.source?.cancel()
-                self.source = nil
-                self.onDirectoryInvalidated()
+                self.invalidateDirectory()
                 return
             }
             self.stabilityRetries = 0
@@ -276,12 +280,31 @@ private final class DirectoryWatcher: @unchecked Sendable {
         // PDFWatchFolder already rejects callbacks from this generation. The
         // main actor need not wait on an in-flight read from a slow volume.
         queue.async { [self] in
-            isStopped = true
-            scanWorkItem?.cancel()
-            scanWorkItem = nil
-            source?.cancel()
-            source = nil
+            stopOnQueue()
         }
+    }
+
+    private func stopOnQueue() {
+        isStopped = true
+        scanWorkItem?.cancel()
+        scanWorkItem = nil
+        source?.cancel()
+        source = nil
+    }
+
+    private func invalidateDirectory() {
+        stopOnQueue()
+        onDirectoryInvalidated()
+    }
+
+    /// kqueue tracks an inode; enumeration opens a path. A replaced
+    /// parent or a retargeted symlink need not emit an event on our inode.
+    private func watchedDirectoryMatches(_ fd: Int32) -> Bool {
+        var watched = stat()
+        var current = stat()
+        return fstat(fd, &watched) == 0
+            && stat(directoryURL.path, &current) == 0
+            && watched.st_dev == current.st_dev && watched.st_ino == current.st_ino
     }
 
     private func scheduleScan(after delay: TimeInterval) {
@@ -323,7 +346,11 @@ private final class DirectoryWatcher: @unchecked Sendable {
     }
 
     private func scanDirectory(retryRejected: Bool = false) {
-        guard !isStopped else { return }
+        guard !isStopped, let fd = source?.handle else { return }
+        guard watchedDirectoryMatches(fd) else {
+            invalidateDirectory()
+            return
+        }
 
         let signpostID = Self.signposter.makeSignpostID()
         let signpostState = Self.signposter.beginInterval("WatchDirectoryScan", id: signpostID)
@@ -332,12 +359,22 @@ private final class DirectoryWatcher: @unchecked Sendable {
         // Do not treat an unreadable directory as empty: that would forget
         // previously seeded PDFs and enqueue all of them on the next scan.
         var accepted: [PDFIntake.Accepted] = []
-        let scan = Self.scanVisibleRegularFiles(in: directoryURL).map { entries in
+        let entries = Self.scanVisibleRegularFiles(in: directoryURL)
+        guard watchedDirectoryMatches(fd) else {
+            invalidateDirectory()
+            return
+        }
+        let scan = entries.map { entries in
             filter.processScan(entries, retryRejected: retryRejected) { url in
                 guard case .accepted(let input) = PDFIntake.validate(url) else { return false }
                 accepted.append(input)
                 return true
             }
+        }
+        // No detection or dedup state escapes if the path changed while hashing.
+        guard watchedDirectoryMatches(fd) else {
+            invalidateDirectory()
+            return
         }
         let retrying = (scan?.recheck ?? true) && stabilityRetries < Self.maxStabilityRetries
         if let scan {
