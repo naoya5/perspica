@@ -38,6 +38,9 @@ final class AppSettings {
         static let pdfOutputFolder = "pdfOutputFolder"
         static let pdfOpenWhenDone = "pdfOpenWhenDone"
         static let pdfMakeDual = "pdfMakeDual"
+        static let pdfWatchFolderEnabled = "pdfWatchFolderEnabled"
+        static let pdfWatchFolderPath = "pdfWatchFolderPath"
+        static let pdfWatchFolderHistory = "pdfWatchFolderHistory"
         static let overlayLanguage = "overlayLanguage"
         static let overlayMinScale = "overlayMinScale"
         static let overlayLiveFollowDefault = "overlayLiveFollowDefault"
@@ -55,6 +58,7 @@ final class AppSettings {
             selectionShortcut, panelShortcut, screenShortcut,
             engineIdleMinutes, selectedModelID, modelPath,
             pdfOutputSameFolder, pdfOutputFolder, pdfOpenWhenDone, pdfMakeDual,
+            pdfWatchFolderEnabled, pdfWatchFolderPath, pdfWatchFolderHistory,
             overlayLanguage, overlayMinScale, overlayLiveFollowDefault,
             keepHistory, historyRetentionDays,
             licenseConsent, hasSeenOnboarding,
@@ -277,6 +281,23 @@ final class AppSettings {
     var pdfMakeDual: Bool {
         get { bool(Key.pdfMakeDual, default: true) }
         set { store(Key.pdfMakeDual, newValue) }
+    }
+
+    var pdfWatchFolderEnabled: Bool {
+        get { bool(Key.pdfWatchFolderEnabled, default: false) }
+        set { store(Key.pdfWatchFolderEnabled, newValue) }
+    }
+
+    var pdfWatchFolderPath: String {
+        get { string(Key.pdfWatchFolderPath) ?? "" }
+        set { store(Key.pdfWatchFolderPath, newValue) }
+    }
+
+    /// JSON-encoded bounded LRU history of watch-folder files already processed,
+    /// preventing accidental re-translation across app restarts.
+    var pdfWatchFolderHistory: String {
+        get { string(Key.pdfWatchFolderHistory) ?? "" }
+        set { store(Key.pdfWatchFolderHistory, newValue) }
     }
 
 
