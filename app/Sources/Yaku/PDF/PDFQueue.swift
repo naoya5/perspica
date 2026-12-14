@@ -8,7 +8,7 @@ import YakuCore
 ///
 /// Everything the surfaces show about PDFs comes from here: the panel's
 /// 「作業中の PDF」 row, the menu bar icon's progress ring, the island, and the
-/// manager's list. The engine is held open for the whole job (SPEC 7.1). The
+/// manager's list. A running engine stays open for the job (SPEC 7.1). The
 /// native translator sends up to four paragraphs at a time, which is the
 /// figure SPEC 7.3 measured against.
 @MainActor
@@ -161,26 +161,13 @@ final class PDFQueue {
         store.saveNow(invalidatingGlossary: false)
         onProgress?(job)
 
-        // SPEC 7.1: the engine is started when a PDF arrives, and is not
-        // stopped for idle time while the job runs. `finish` balances this.
+        // Suspend idle shutdown for the job, but let engine.stream start the
+        // model on the first cache miss. Fully cached jobs need no engine.
         engine.beginPDFWork()
-        let running = await engine.ensureRunning()
-        guard runningID == job.id else {
-            engine.endPDFWork()
-            return
-        }
-        // 取り消し pressed while the engine was starting: there was no job
-        // task to cancel, so the answer is read here.
         if cancelledJobID == job.id {
             finish(job, state: .cancelled, message: "")
             return
         }
-        guard running else {
-            let failure = TranslationCoordinator.TranslationFailure(startFailure: engine.lastStartFailure)
-            finish(job, state: .failed, message: failure.message)
-            return
-        }
-
         guard let input = PDFIntake.resolve(job.inputBookmark),
               case .accepted(let accepted) = await PDFIntake.validateInBackground(input)
         else {
@@ -318,6 +305,9 @@ final class PDFQueue {
                 for try await piece in await engine.stream(request, priority: .pdf) {
                     buffer += piece
                 }
+                // Cancelling while waiting for startup can end the stream
+                // normally. Never cache an incomplete chunk as a translation.
+                try Task.checkCancellation()
                 let cleaned = TranslationCleanup.clean(buffer)
                 finished.append(cleaned)
                 pairs.append(HistoryPair(source: chunk.text, target: cleaned))
@@ -349,6 +339,8 @@ final class PDFQueue {
         AppLog.write("pdf: \(job.fileName) failed: \(error)")
         let message: String
         switch error {
+        case EngineStreamError.startFailed:
+            message = TranslationCoordinator.TranslationFailure(startFailure: engine.lastStartFailure).message
         case NativePDFTranslator.Failure.encrypted: message = "パスワード付きの PDF は訳せません"
         case NativePDFTranslator.Failure.unreadable: message = "PDF を読めませんでした"
         case NativePDFTranslator.Failure.noText: message = "訳せる文字が見つかりませんでした（画像だけの PDF は訳せません）"
@@ -472,8 +464,8 @@ final class PDFQueue {
     // MARK: actions
 
     /// 取り消し: cancels the job's task, which stops between paragraphs and
-    /// pages. While the engine is still starting there is no task yet; `start`
-    /// reads `cancelledJobID` after the engine answers.
+    /// pages. During input validation there is no task yet; `start` checks
+    /// `cancelledJobID` before launching the translator.
     func cancel(_ job: PDFJob) {
         if job.id == runningID {
             cancelledJobID = job.id
