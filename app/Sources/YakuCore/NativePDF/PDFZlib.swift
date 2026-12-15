@@ -1,4 +1,5 @@
 import Compression
+import CYakuKernels
 import Foundation
 
 /// zlib (RFC 1950) streams on top of the Compression framework.
@@ -76,8 +77,7 @@ public enum PDFZlib {
             stream.src_size = raw.count
             var output = Data()
             output.reserveCapacity(min(payload.count * 4, 1 << 24))
-            var a: UInt64 = 1
-            var b: UInt64 = 0
+            var adler: UInt32 = 1
             var status = COMPRESSION_STATUS_OK
             while status == COMPRESSION_STATUS_OK {
                 stream.dst_ptr = buffer
@@ -88,20 +88,13 @@ public enum PDFZlib {
                     let produced = chunkSize - stream.dst_size
                     if produced > 0 {
                         output.append(buffer, count: produced)
-                        var i = 0
-                        while i < produced {
-                            a += UInt64(buffer[i])
-                            b += a
-                            i += 1
-                        }
-                        a %= 65521
-                        b %= 65521
+                        adler = yaku_adler32(adler, buffer, produced)
                     }
                 default:
                     return nil
                 }
             }
-            return (output, UInt32(b) << 16 | UInt32(a))
+            return (output, adler)
         }
         // The streaming decoder reports a corrupt stream as an error, so the
         // checksum only has to catch data that decodes to the wrong bytes.
@@ -110,23 +103,8 @@ public enum PDFZlib {
     }
 
     private static func checksum(_ data: Data) -> UInt32 {
-        var a: UInt64 = 1
-        var b: UInt64 = 0
         data.withUnsafeBytes { raw in
-            var index = 0
-            // Summing in 64-bit chunks keeps the per-byte work at one add each
-            // and the reduction rare; the chunk size keeps b far from overflow.
-            while index < raw.count {
-                let end = min(index + 65536, raw.count)
-                while index < end {
-                    a += UInt64(raw[index])
-                    b += a
-                    index += 1
-                }
-                a %= 65521
-                b %= 65521
-            }
+            yaku_adler32(1, raw.bindMemory(to: UInt8.self).baseAddress, raw.count)
         }
-        return UInt32(b) << 16 | UInt32(a)
     }
 }

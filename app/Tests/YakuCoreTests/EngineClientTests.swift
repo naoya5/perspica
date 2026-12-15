@@ -133,6 +133,19 @@ struct EngineClientTests {
         }
     }
 
+    @Test("tokenization preserves fallback schema handling and HTTP errors")
+    func tokenizeKeepsFoundationFallback() async throws {
+        let client = makeClient()
+        StubURLProtocol.reset(chunks: [Data(#"{"tokens":[10,20,30]}"#.utf8)])
+        #expect(try await client.tokenize("first") == [10, 20, 30])
+        StubURLProtocol.reset(chunks: [Data(#"{"extra":"future field","token\u0073":[0,7]}"#.utf8)])
+        #expect(try await client.tokenize("second") == [0, 7])
+        StubURLProtocol.reset(chunks: [Data(#"{"tokens":["not an integer"]}"#.utf8)])
+        await #expect(throws: EngineError.notHTTP) { try await client.tokenize("third") }
+        StubURLProtocol.reset(status: 500, chunks: [Data(#"{"tokens":[1]}"#.utf8)])
+        await #expect(throws: EngineError.httpStatus(500)) { try await client.tokenize("fourth") }
+    }
+
     @Test("the default session keeps no response on disk or in memory")
     func defaultSessionHasNoCache() {
         let configuration = EngineClient.privateSession.configuration

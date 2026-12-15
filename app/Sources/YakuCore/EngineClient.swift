@@ -136,6 +136,7 @@ public struct EngineClient: Sendable {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw EngineError.notHTTP }
         guard http.statusCode == 200 else { throw EngineError.httpStatus(http.statusCode) }
+        if let tokens = EngineJSON.tokenArray(data) { return tokens }
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tokens = object["tokens"] as? [Int] else { throw EngineError.notHTTP }
         return tokens
