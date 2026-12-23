@@ -63,13 +63,14 @@ struct WindowProbe: NSViewRepresentable {
 final class WindowActivation {
     static let shared = WindowActivation()
 
-    func activate(_ window: NSWindow) {
+    func activate(_ window: NSWindow, needsSceneSettle: Bool = true) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         AppLog.write("window: appeared; activation policy regular visible=\(window.isVisible) "
             + "num=\(window.windowNumber) level=\(window.level.rawValue) active=\(NSApp.isActive)")
+        guard needsSceneSettle else { return }
         // SwiftUI settles the scene's own window state right after the view
         // appears, which can undo the ordering above, so it is repeated once
         // the run loop has finished that pass.

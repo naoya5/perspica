@@ -28,6 +28,7 @@ struct ManagerWindowView: View {
         .frame(minWidth: 820, minHeight: 560)
         .background(WindowProbe { window in
             WindowBridge.shared.adopt(openWindow: openWindow, openSettings: openSettings)
+            WindowBridge.shared.managerWindow = window
             WindowActivation.shared.activate(window)
         })
         .onAppear {

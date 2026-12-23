@@ -21,6 +21,7 @@ struct OnboardingView: View {
         }
         .frame(minWidth: 820, minHeight: 560)
         .background(WindowProbe { window in
+            WindowBridge.shared.onboardingWindow = window
             WindowActivation.shared.activate(window)
         })
         .onAppear {

@@ -24,6 +24,9 @@ final class WindowBridge {
     /// retried instead of being lost.
     var isReady = false
 
+    @ObservationIgnored weak var managerWindow: NSWindow?
+    @ObservationIgnored weak var onboardingWindow: NSWindow?
+
     private var pendingOpen: (id: String, action: @MainActor () -> Void)?
 
     func adopt(openWindow: OpenWindowAction, openSettings: OpenSettingsAction) {
@@ -42,6 +45,7 @@ final class WindowBridge {
     func openManager(page: ManagerSection? = nil) {
         if let page { ManagerState.shared.section = page }
         AppLog.write("window bridge: open manager page=\(ManagerState.shared.section.rawValue)")
+        guard !raiseExisting(managerWindow) else { return }
         perform(id: WindowID.manager) { [weak self] in
             self?.openWindow?(id: WindowID.manager)
         }
@@ -49,9 +53,16 @@ final class WindowBridge {
 
     func openOnboarding() {
         AppLog.write("window bridge: open onboarding")
+        guard !raiseExisting(onboardingWindow) else { return }
         perform(id: WindowID.onboarding) { [weak self] in
             self?.openWindow?(id: WindowID.onboarding)
         }
+    }
+
+    private func raiseExisting(_ window: NSWindow?) -> Bool {
+        guard let window, window.isVisible || window.isMiniaturized else { return false }
+        WindowActivation.shared.activate(window, needsSceneSettle: false)
+        return true
     }
 
     func openSettingsWindow() {
