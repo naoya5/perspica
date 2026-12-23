@@ -122,11 +122,20 @@ struct ModelCatalogTests {
         #expect(model.shortName == "PLaMo 0.8B")
     }
 
-    @Test("the download URL points at Hugging Face")
+    @Test("download URLs pin the official revision for each catalog digest")
     func url() {
-        let model = ModelCatalog.models[1]
-        #expect(model.downloadURL.absoluteString
-            == "https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/resolve/main/plamo-3-translate-2b-Q4_K_M.gguf")
+        let revisions = [
+            "0.8b": "dbeb0856cb0b004b484f190bb71dd65876297013",
+            "2b": "232fbd7916519edecddfdae0beae7e76fe70453f",
+            "8b": "2234f168757f570714b333049c9d018161ec5277",
+        ]
+
+        for model in ModelCatalog.models {
+            let revision = revisions[model.id] ?? ""
+            #expect(!revision.isEmpty)
+            #expect(model.downloadURL.absoluteString
+                == "https://huggingface.co/\(model.repository)/resolve/\(revision)/\(model.fileName)")
+        }
     }
 
     @Test("lookup by id, and the default is 0.8B")
