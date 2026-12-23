@@ -87,7 +87,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppLog.rotateIfNeeded()
         AppLog.write("launch args=[\(Self.loggableLaunchArguments().joined(separator: " "))]")
 
-        NSApp.setActivationPolicy(.accessory)
+        // Keep CLI/demo invocations out of the Dock, but closing the normal
+        // app's window must not remove its icon (it is how users reopen it).
+        if isAutomationLaunch { NSApp.setActivationPolicy(.accessory) }
         installQuitHandler()
         // SwiftUI builds its menus after launch, so look twice.
         installQuitMenuItem()
@@ -160,12 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setUpPDF()
         setUpDemo()
-
-        if !settings.hasSeenOnboarding, demo.surface == nil, demo.downloadModelID == nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                WindowBridge.shared.openOnboarding()
-            }
-        }
+        if isUserOpenApplicationEvent { openPrimaryWindow() }
 
         if let closeAfter = demo.closeWindowsAfter {
             DispatchQueue.main.asyncAfter(deadline: .now() + closeAfter) {
@@ -185,6 +182,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     NSApp.terminate(nil)
                 }
             }
+        }
+    }
+
+    private var isAutomationLaunch: Bool {
+        CommandLine.arguments.dropFirst().contains { $0.hasPrefix("--demo-") }
+    }
+
+    /// SwiftUI suppresses its default scene, so there is no untitled-file
+    /// callback. AppKit delivers the active Apple event during didFinish.
+    /// Ignore CLI runs, login launches, and opening documents via Finder.
+    private var isUserOpenApplicationEvent: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEOpenApplication) else { return false }
+        let launchKind = event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+        return ![keyAELaunchedAsLogInItem, keyAELaunchedAsServiceItem].contains { kind in
+            launchKind == OSType(kind) || event.paramDescriptor(forKeyword: AEKeyword(kind)) != nil
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Treat a Dock click as a request for the primary window, even when
+    /// AppKit sees another visible panel or a minimized window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openPrimaryWindow()
+        return false
+    }
+
+    private func openPrimaryWindow() {
+        guard !isAutomationLaunch else { return }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if AppSettings.shared.hasSeenOnboarding {
+            WindowBridge.shared.openManager()
+        } else {
+            WindowBridge.shared.openOnboarding()
         }
     }
 

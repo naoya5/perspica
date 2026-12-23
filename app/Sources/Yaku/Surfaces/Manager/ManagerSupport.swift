@@ -58,13 +58,7 @@ struct WindowProbe: NSViewRepresentable {
     }
 }
 
-/// Shows the app in the Dock and ⌘Tab while a hand-opened window is up, and
-/// hides it again when the last one closes (SPEC 4.4).
-///
-/// The close is noticed from the view's `onDisappear` rather than from
-/// `NSWindow.willCloseNotification`: the notification's `object` cannot cross
-/// into a main-actor closure under Swift 6's checking, and the view's own
-/// lifecycle is enough here.
+/// Brings a user-opened window to the front.
 @MainActor
 final class WindowActivation {
     static let shared = WindowActivation()
@@ -72,6 +66,7 @@ final class WindowActivation {
     func activate(_ window: NSWindow) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         AppLog.write("window: appeared; activation policy regular visible=\(window.isVisible) "
             + "num=\(window.windowNumber) level=\(window.level.rawValue) active=\(NSApp.isActive)")
@@ -93,18 +88,6 @@ final class WindowActivation {
         window.orderFrontRegardless()
         AppLog.write("window: settle re-ordered num=\(window.windowNumber) "
             + "visible=\(window.isVisible) active=\(NSApp.isActive)")
-    }
-
-    /// Called when a hand-opened window goes away. The panel and the HUD are
-    /// above the normal window level, so they do not keep the Dock icon alive.
-    func windowDidDisappear() {
-        let remaining = NSApp.windows.filter { $0.isVisible && $0.level == .normal }
-        guard remaining.isEmpty else {
-            AppLog.write("window: closed, \(remaining.count) still open")
-            return
-        }
-        NSApp.setActivationPolicy(.accessory)
-        AppLog.write("window: last one closed; activation policy accessory")
     }
 }
 

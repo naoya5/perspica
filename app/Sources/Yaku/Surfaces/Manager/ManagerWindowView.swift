@@ -35,13 +35,6 @@ struct ManagerWindowView: View {
             model.refresh(for: state.section)
             AppLog.write("manager: appeared on \(state.section.rawValue)")
         }
-        .onDisappear {
-            // The window closed: give the run loop a turn so the window is
-            // really gone, then drop the Dock icon if nothing else is open.
-            DispatchQueue.main.async {
-                WindowActivation.shared.windowDidDisappear()
-            }
-        }
     }
 
     // MARK: sidebar

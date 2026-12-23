@@ -125,7 +125,7 @@ PFNのPLaMo 3 TranslateをMacの中だけで動かし、文・PDF・画面を日
 ### 4.4管理画面（F2・F5）
 
 - SwiftUIの`Window`シーン1枚。最小820 × 560。`NavigationSplitView`（サイドバーとtoolbarはmacOS 26の標準どおりLiquid Glassになる。自前でガラスを足さない）
-- 開いている間だけDockと ⌘Tabに出す（`NSApp.setActivationPolicy(.regular)`）。閉じたら`.accessory`に戻す
+- 起動中はDockと ⌘Tabに出す。通常起動とDockの再クリックでは管理画面を開く（初回は案内）。ログイン時の自動起動はウィンドウを開かない
 - サイドバーの各項目は次のとおり。
   | 項目 | 中身 |
   |---|---|
