@@ -62,11 +62,6 @@ struct SettingsRootView: View {
         .onAppear {
             AppLog.write("settings: appeared on \(state.tab.rawValue)")
         }
-        .onDisappear {
-            DispatchQueue.main.async {
-                WindowActivation.shared.windowDidDisappear()
-            }
-        }
     }
 }
 

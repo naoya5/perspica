@@ -28,19 +28,13 @@ struct ManagerWindowView: View {
         .frame(minWidth: 820, minHeight: 560)
         .background(WindowProbe { window in
             WindowBridge.shared.adopt(openWindow: openWindow, openSettings: openSettings)
+            WindowBridge.shared.managerWindow = window
             WindowActivation.shared.activate(window)
         })
         .onAppear {
             WindowBridge.shared.adopt(openWindow: openWindow, openSettings: openSettings)
             model.refresh(for: state.section)
             AppLog.write("manager: appeared on \(state.section.rawValue)")
-        }
-        .onDisappear {
-            // The window closed: give the run loop a turn so the window is
-            // really gone, then drop the Dock icon if nothing else is open.
-            DispatchQueue.main.async {
-                WindowActivation.shared.windowDidDisappear()
-            }
         }
     }
 

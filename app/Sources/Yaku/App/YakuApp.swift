@@ -18,7 +18,8 @@ struct YakuApp: App {
             )
         }
         .defaultSize(width: 980, height: 640)
-        // A menu bar app must not open a window just because it launched.
+        // The app delegate opens this scene for user launches and Dock reopens.
+        // Letting SwiftUI open it automatically would also open it at login.
         .defaultLaunchBehavior(.suppressed)
         .commands {
             // SPEC 12: ⌘1〜⌘5 pick the sidebar item. These are menu commands,

@@ -21,17 +21,13 @@ struct OnboardingView: View {
         }
         .frame(minWidth: 820, minHeight: 560)
         .background(WindowProbe { window in
+            WindowBridge.shared.onboardingWindow = window
             WindowActivation.shared.activate(window)
         })
         .onAppear {
             page = min(max(initialPage - 1, 0), 3)
             model.refreshInstalled()
             AppLog.write("onboarding: appeared page=\(page + 1)")
-        }
-        .onDisappear {
-            DispatchQueue.main.async {
-                WindowActivation.shared.windowDidDisappear()
-            }
         }
     }
 
@@ -66,6 +62,7 @@ struct OnboardingView: View {
                     AppSettings.shared.hasSeenOnboarding = true
                     AppLog.write("onboarding: finished")
                     dismiss()
+                    WindowBridge.shared.openManager()
                 } else {
                     withAnimation(.snappy(duration: 0.25)) { page += 1 }
                 }
