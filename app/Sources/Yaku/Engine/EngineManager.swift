@@ -342,7 +342,7 @@ final class EngineManager {
             AppLog.write("engine start failed: llama-server not found")
             return false
         }
-        if let version = Self.version(of: executable), !version.isSupported() {
+        if let version = await Self.versionAsync(of: executable), !version.isSupported() {
             lastStartFailure = .executableTooOld(found: version.description)
             setState(.failed("llama.cpp が古すぎます"))
             AppLog.write("engine start failed: llama-server \(version) is older than \(LlamaServerVersion.minimum)")
@@ -447,18 +447,29 @@ final class EngineManager {
         self.loadedModelLabel = resolution.label
         AppLog.write("engine start shell=\(shellPid) port=\(freePort) model=\(model) (\(resolution.label))")
 
-        let serverPid = await waitForServerPid()
-        self.serverPid = serverPid
-        EnginePidFile.write(EnginePidRecord(
-            pid: shellPid,
-            serverPid: serverPid,
-            port: freePort,
-            executable: executable,
-            model: model,
-            startedAt: Date().ISO8601Format()
-        ))
-        AppLog.write("engine start server=\(serverPid ?? 0) watchdog=\(EngineWatchdog.script.count) bytes")
-        if Task.isCancelled { return false }
+        // The watchdog reports the server's pid a few hundredths of a second
+        // after the launch. Waiting for it before the first `/health` probe
+        // would delay every poll by that much, so the wait runs beside the
+        // health polling and writes the pid record the moment the pid is known
+        // (while the model is loading, the record is already there for the next
+        // launch to reap).
+        let pidTask = Task { [weak self] () -> pid_t? in
+            let pid = await self?.waitForServerPid() ?? nil
+            // A cancelled start is owned by `stop()` from here on, which
+            // removes the record; do not write one behind its back.
+            if Task.isCancelled { return pid }
+            self?.serverPid = pid
+            EnginePidFile.write(EnginePidRecord(
+                pid: shellPid,
+                serverPid: pid,
+                port: freePort,
+                executable: executable,
+                model: model,
+                startedAt: Date().ISO8601Format()
+            ))
+            AppLog.write("engine start server=\(pid ?? 0) watchdog=\(EngineWatchdog.script.count) bytes")
+            return pid
+        }
 
         let client = EngineClient(baseURL: URL(string: "http://127.0.0.1:\(freePort)")!, apiKey: key)
         let deadline = launched.addingTimeInterval(Self.startupTimeout)
@@ -469,6 +480,10 @@ final class EngineManager {
             isAlive: { [weak self] in await self?.isShellRunning(shellPid) ?? false },
             onLoading: { [weak self] in await self?.noteStartupLoading(since: launched) }
         )
+        // Anything other than a ready engine stops the pid wait, and waiting for
+        // it here keeps its record write in order with the cleanup below.
+        if outcome != .ready { pidTask.cancel() }
+        let serverPid = await pidTask.value
         switch outcome {
         case .cancelled:
             return false
@@ -653,7 +668,7 @@ final class EngineManager {
                 AppLog.write("leftover engine pid=\(pid) is gone")
                 continue
             }
-            guard let command = Self.commandLine(of: pid) else {
+            guard let command = await Self.commandLineAsync(of: pid) else {
                 AppLog.write("leftover engine pid=\(pid): could not read its command line; leaving it")
                 continue
             }
@@ -697,11 +712,32 @@ final class EngineManager {
     /// The version `executable --version` reports, read once per file: users
     /// upgrade Homebrew's llama.cpp while the app runs, so a changed file is read
     /// again. Nil when it cannot be read; such a build is tried rather than refused.
-    static func version(of executable: String) -> LlamaServerVersion? {
+    ///
+    /// The child process is started and waited for off the main actor: a slow
+    /// `--version` must not hold the UI while the start is being decided.
+    static func versionAsync(of executable: String) async -> LlamaServerVersion? {
+        let key = versionCacheKey(for: executable)
+        if let cached = versionCache[key] { return cached }
+        let version = await Task.detached(priority: .userInitiated) {
+            readVersion(of: executable)
+        }.value
+        AppLog.write("engine llama-server version \(version?.description ?? "unknown")")
+        versionCache[key] = version
+        return version
+    }
+
+    /// Builds already read the version of, keyed by `versionCacheKey`.
+    private static var versionCache: [String: LlamaServerVersion?] = [:]
+
+    /// The cache key for a build: the resolved path plus its modification date,
+    /// so an upgraded llama.cpp is read again.
+    private static func versionCacheKey(for executable: String) -> String {
         let modified = (try? FileManager.default.attributesOfItem(atPath: executable)[.modificationDate]) as? Date
         let resolved = (executable as NSString).resolvingSymlinksInPath
-        let key = "\(resolved)|\(modified?.timeIntervalSince1970 ?? 0)"
-        if let cached = versionCache[key] { return cached }
+        return "\(resolved)|\(modified?.timeIntervalSince1970 ?? 0)"
+    }
+
+    private nonisolated static func readVersion(of executable: String) -> LlamaServerVersion? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["--version"]
@@ -716,13 +752,8 @@ final class EngineManager {
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let version = LlamaServerVersion.parse(String(decoding: data, as: UTF8.self))
-        AppLog.write("engine llama-server version \(version?.description ?? "unknown")")
-        versionCache[key] = version
-        return version
+        return LlamaServerVersion.parse(String(decoding: data, as: UTF8.self))
     }
-
-    private static var versionCache: [String: LlamaServerVersion?] = [:]
 
     /// Opens a socket on port 0 and lets the OS pick a free port for us.
     static func freePort() -> UInt16? {
@@ -765,7 +796,15 @@ final class EngineManager {
         }
     }
 
-    static func commandLine(of pid: Int32) -> String? {
+    /// `ps` is a child process of its own and its output is read to the end, so
+    /// it runs off the main actor.
+    static func commandLineAsync(of pid: Int32) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            commandLine(of: pid)
+        }.value
+    }
+
+    nonisolated static func commandLine(of pid: Int32) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
         process.arguments = ["-ww", "-o", "command=", "-p", "\(pid)"]

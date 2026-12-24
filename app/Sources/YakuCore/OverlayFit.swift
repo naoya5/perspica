@@ -296,4 +296,25 @@ public enum OverlayContext {
         guard joined.count > limit else { return joined }
         return String(joined.prefix(limit))
     }
+
+    /// One context prefix for the whole screen, the same for every block of a
+    /// capture: the blocks in reading order, blank ones skipped, cut off at
+    /// `maxCharacters`.
+    ///
+    /// The engine caches the prompt prefix of a request (`cache_prompt`), so
+    /// identical prefixes let the blocks of one screen reuse the K/V of the
+    /// earlier ones across the parallel slots. Context that differed per block
+    /// found a cold prefix every time.
+    public static func sharedContext(in texts: [String], maxCharacters: Int = limit) -> String {
+        var pieces: [String] = []
+        pieces.reserveCapacity(texts.count)
+        for text in texts {
+            let piece = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !piece.isEmpty else { continue }
+            pieces.append(piece)
+        }
+        let joined = pieces.joined(separator: " ")
+        guard joined.count > maxCharacters else { return joined }
+        return String(joined.prefix(max(0, maxCharacters)))
+    }
 }
