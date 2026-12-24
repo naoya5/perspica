@@ -10,10 +10,11 @@ import Observation
 /// a single translation, because each new animation restarted before the
 /// previous one finished.
 ///
-/// This driver instead advances a plain value at 30Hz while there is text left
-/// to reveal, so the number of renders is bounded no matter how fast the model
-/// streams. Characters still take 140ms each; a burst is spread over at most
-/// 0.3s so the reveal stays visible without lagging behind.
+/// This driver advances a plain value at 60Hz while there is text left to
+/// reveal, so the number of renders is bounded no matter how fast the model
+/// streams. Each tick eases proportionally into the target while keeping a
+/// minimum step so bursts still finish within `maximumBurst` without stopping
+/// abruptly between arriving chunks.
 @MainActor
 @Observable
 final class TextRevealDriver {
@@ -21,14 +22,18 @@ final class TextRevealDriver {
     private(set) var revealed: Double = 0
 
     /// Renders per second while text is arriving.
-    static let tickRate: Double = 30
+    static let tickRate: Double = 60
     /// How long one character takes to appear.
     static let perCharacter: Double = 0.14
     /// The longest a burst of characters may take in total.
     static let maximumBurst: Double = 0.30
+    /// Fraction of the remaining distance closed per 60Hz tick.
+    private static let smoothingFactor: Double = 0.16
+    /// Distance below which the reveal snaps to `target` and stops the timer.
+    private static let snapThreshold: Double = 0.001
 
     private var target: Int = 0
-    private var rate: Double = 0
+    private var minStep: Double = 0
     @ObservationIgnored private var timer: Timer?
 
     /// Called whenever the translation text changes.
@@ -37,19 +42,21 @@ final class TextRevealDriver {
             // New text replaced the old one; show it from the start.
             revealed = Double(count)
             target = count
+            minStep = 0
             stopTimer()
             return
         }
         guard count > target || count > Int(revealed) else { return }
 
-        // The rate must cover the whole remaining distance, not just this
-        // piece: a burst that arrives while the reveal is already behind would
-        // otherwise take far longer than the burst lasts. (An earlier version
-        // computed the rate from the newest piece alone and settled at 10
-        // characters a second, so the timer never caught up and never stopped.)
+        // The minimum step must cover the whole remaining distance, not just
+        // this piece: a burst that arrives while the reveal is already behind
+        // would otherwise take far longer than the burst lasts. (An earlier
+        // version computed the rate from the newest piece alone and settled at
+        // 10 characters a second, so the timer never caught up.)
         let remaining = max(Double(count) - revealed, 1)
         let duration = min(Self.perCharacter * remaining, Self.maximumBurst)
-        rate = remaining / duration
+        let ticks = max(duration * Self.tickRate, 1)
+        minStep = remaining / ticks
         target = count
         startTimerIfNeeded()
     }
@@ -58,6 +65,7 @@ final class TextRevealDriver {
     func finish(to count: Int) {
         revealed = Double(count)
         target = count
+        minStep = 0
         stopTimer()
     }
 
@@ -87,14 +95,18 @@ final class TextRevealDriver {
 
     private func tick() {
         let remaining = Double(target) - revealed
-        guard remaining > 0 else {
+        guard remaining > Self.snapThreshold else {
             revealed = Double(target)
             stopTimer()
             return
         }
-        revealed = min(Double(target), revealed + rate / Self.tickRate)
-        if revealed >= Double(target) {
+        let step = max(minStep, remaining * Self.smoothingFactor, 0.01)
+        let next = revealed + step
+        if Double(target) - next <= Self.snapThreshold {
+            revealed = Double(target)
             stopTimer()
+        } else {
+            revealed = next
         }
     }
 }

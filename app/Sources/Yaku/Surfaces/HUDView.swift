@@ -24,7 +24,6 @@ final class HUDModel {
     var notice: HUDNotice?
     var canReplace = false
     var contentHeight: CGFloat = HUDLayout.minimumTextHeight + HUDLayout.footerHeight + HUDLayout.innerPadding * 2
-    var textContentHeight: CGFloat = 0
 }
 
 /// Callbacks the HUD view needs. Closures rather than a reference to the
@@ -48,7 +47,8 @@ struct HUDView: View {
             Color.clear
             shape
                 .frame(width: HUDLayout.width, height: model.contentHeight, alignment: .top)
-                .offset(x: HUDLayout.shadowMargin, y: 0)
+                .scaleEffect(scale, anchor: .top)
+                .offset(x: HUDLayout.shadowMargin, y: verticalOffset)
                 .opacity(model.isVisible ? 1 : 0)
                 .animation(model.isVisible ? openAnimation : closeAnimation, value: model.isVisible)
         }
@@ -79,6 +79,15 @@ struct HUDView: View {
     }
 
     private var closeAnimation: Animation { .easeInOut(duration: 0.16) }
+
+    /// With "reduce motion" on the HUD only fades.
+    private var scale: CGFloat {
+        reduceMotion ? 1 : (model.isVisible ? 1 : 0.97)
+    }
+
+    private var verticalOffset: CGFloat {
+        reduceMotion ? 0 : (model.isVisible ? 0 : 4)
+    }
 
     private var shape: some View {
         content
@@ -114,7 +123,16 @@ struct HUDView: View {
                 let errorBody = max(messageHeight + 8 + 22, 52)
                 height = errorBody + HUDLayout.footerHeight + HUDLayout.innerPadding * 2
             default:
-                let wanted = model.textContentHeight + HUDLayout.footerHeight + HUDLayout.innerPadding * 2
+                // Measure the displayed string directly instead of reading back
+                // the laid-out frame, which avoided a layout feedback loop on
+                // the panel (SPEC 14). Add 4pt slack for CJK/descender metrics.
+                let measured = TextMetrics.height(
+                    coordinator.optionDown ? coordinator.hud.sourceText : coordinator.hud.translation,
+                    width: HUDLayout.contentWidth,
+                    size: HUDLayout.fontSize,
+                    lineSpacing: HUDLayout.lineSpacing
+                )
+                let wanted = measured + HUDLayout.footerHeight + HUDLayout.innerPadding * 2 + 4
                 height = min(
                     max(wanted, HUDLayout.minimumTextHeight + HUDLayout.footerHeight + HUDLayout.innerPadding * 2),
                     HUDLayout.maxHeight
@@ -182,11 +200,6 @@ struct HUDView: View {
                         )
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .id("translation")
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                if abs(model.textContentHeight - height) > 0.5 {
-                                    model.textContentHeight = height
-                                }
-                            }
                     }
                     .defaultScrollAnchor(.top)
                     .scrollIndicators(.automatic)
