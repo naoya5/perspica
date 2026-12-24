@@ -622,94 +622,84 @@ final class TranslationCoordinator {
             return
         }
 
-        while true {
-            guard currentID == id else { return }
+        guard currentID == id else { return }
 
-            if !engine.isRunning {
-                mutate(surface) {
-                    if $0.phase != .preparing { $0.phase = .preparing }
-                }
-            }
-            guard await engine.ensureRunning() else {
-                guard currentID == id else { return }
-                let failure: TranslationFailure = TranslationFailure(startFailure: engine.lastStartFailure)
-                mutate(surface) { $0.phase = .failed(failure) }
-                AppLog.write("translate failed id=\(shortID(id)) engine start (\(String(describing: engine.lastStartFailure)))")
-                return
-            }
+        do {
+            let result = try await stream(
+                id: id,
+                surface: surface,
+                chunks: chunks,
+                sourceLanguage: sourceLanguage,
+                target: target,
+                form: formValue,
+                context: context,
+                glossary: glossary,
+                model: model,
+                started: started
+            )
             guard currentID == id else { return }
-            mutate(surface) {
-                if $0.phase != .translating { $0.phase = .translating }
+            let elapsed = CFAbsoluteTimeGetCurrent() - started
+            // A demo repeat holds the translating state (light on, partial
+            // text) instead of settling, so a screenshot and a CPU
+            // measurement both get a stable frame.
+            mutate(surface) { state in
+                state.phase = demoRepeat ? .translating : .done
+                state.elapsed = demoRepeat ? nil : elapsed
+                state.usedCache = result.inferredChunks == 0 && result.reusedChunks > 0
             }
-            engine.markUsed()
-
-            do {
-                let pairs = try await stream(
-                    id: id,
-                    surface: surface,
-                    chunks: chunks,
-                    sourceLanguage: sourceLanguage,
-                    target: target,
-                    form: formValue,
-                    context: context,
-                    glossary: glossary,
-                    started: started
-                )
+            let final = result.translation
+            if !demoRepeat {
+                var entries = result.newCacheEntries
+                entries.append((key: cacheKey, target: final))
+                store.storeBatch(entries)
+            }
+            record(surface: surface, source: text, translation: final, sourceLanguage: sourceLanguage,
+                   target: target, form: formValue, frontApp: frontApp, seconds: elapsed)
+            AppLog.write(String(
+                format: "translate done id=%@ in %.3fs pairs=%d reused=%d inferred=%d",
+                shortID(id), elapsed, result.pairs.count, result.reusedChunks, result.inferredChunks
+            ))
+            if demoRepeat, surface == .panel, currentID == id {
+                // Repeat the first chunk, so the visible text stays short
+                // and the light keeps turning.
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 guard currentID == id else { return }
-                let elapsed = CFAbsoluteTimeGetCurrent() - started
-                // A demo repeat holds the translating state (light on, partial
-                // text) instead of settling, so a screenshot and a CPU
-                // measurement both get a stable frame.
-                mutate(surface) { state in
-                    state.phase = demoRepeat ? .translating : .done
-                    state.elapsed = demoRepeat ? nil : elapsed
-                }
-                let final = state(for: surface).translation
-                if !demoRepeat { store.store(key: cacheKey, target: final) }
-                record(surface: surface, source: text, translation: final, sourceLanguage: sourceLanguage,
-                       target: target, form: formValue, frontApp: frontApp, seconds: elapsed)
-                AppLog.write(String(format: "translate done id=%@ in %.3fs pairs=%d", shortID(id), elapsed, pairs.count))
-                if demoRepeat, surface == .panel, currentID == id {
-                    // Repeat the first chunk, so the visible text stays short
-                    // and the light keeps turning.
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                    guard currentID == id else { return }
-                    start(surface: .panel, text: chunks[0].text, context: context, frontApp: frontApp)
-                }
-                return
-            } catch is CancellationError {
+                start(surface: .panel, text: chunks[0].text, context: context, frontApp: frontApp)
+            }
+            return
+        } catch is CancellationError {
+            AppLog.write("translate cancelled id=\(shortID(id))")
+            return
+        } catch {
+            if Task.isCancelled {
                 AppLog.write("translate cancelled id=\(shortID(id))")
                 return
-            } catch {
-                if Task.isCancelled {
-                    AppLog.write("translate cancelled id=\(shortID(id))")
-                    return
-                }
-                guard currentID == id else { return }
-                // The shared engine stream has already made SPEC 7.1's one
-                // restart attempt. Do not multiply retries in the surface.
-                let failure: TranslationFailure
-                if let streamError = error as? EngineStreamError {
-                    switch streamError {
-                    case .startFailed:
-                        failure = TranslationFailure(startFailure: engine.lastStartFailure)
-                    case .engineStopped:
-                        failure = .engineStopped
-                    case .requestTooLarge:
-                        failure = .requestFailed
-                    }
-                } else {
+            }
+            guard currentID == id else { return }
+            // The shared engine stream has already made SPEC 7.1's one
+            // restart attempt. Do not multiply retries in the surface.
+            let failure: TranslationFailure
+            if let streamError = error as? EngineStreamError {
+                switch streamError {
+                case .startFailed:
+                    failure = TranslationFailure(startFailure: engine.lastStartFailure)
+                case .engineStopped:
+                    failure = .engineStopped
+                case .requestTooLarge:
                     failure = .requestFailed
                 }
-                mutate(surface) { $0.phase = .failed(failure) }
-                AppLog.write("translate failed id=\(shortID(id)) \(error)")
-                return
+            } else {
+                failure = .requestFailed
             }
+            mutate(surface) { $0.phase = .failed(failure) }
+            AppLog.write("translate failed id=\(shortID(id)) \(error)")
+            return
         }
     }
 
     /// Streams every chunk in order, carrying the previous two pairs as
-    /// translation history (SPEC 7.4).
+    /// translation history (SPEC 7.4) and reusing cached chunk translations
+    /// whenever the chunk and its preceding history window are unchanged.
     private func stream(
         id: UUID,
         surface: Surface,
@@ -719,80 +709,75 @@ final class TranslationCoordinator {
         form: TranslationForm?,
         context: String?,
         glossary: [GlossaryPair],
+        model: String,
         started: CFAbsoluteTime
-    ) async throws -> [HistoryPair] {
-        var finishedPrefix = ""
-        var pairs: [HistoryPair] = []
-        pairs.reserveCapacity(chunks.count)
-        let isSingleChunk = chunks.count == 1
-
-        for (index, chunk) in chunks.enumerated() {
-            try Task.checkCancellation()
-
-            // The glossary was narrowed against the whole text; narrow it again
-            // per chunk only when there are multiple chunks.
-            let chunkGlossary = isSingleChunk
-                ? glossary
-                : GlossaryFilter.relevant(glossary, in: chunk.text)
-            let request = PFML3.request(
-                source: chunk.text,
-                sourceLanguage: sourceLanguage,
-                targetLanguage: target,
-                form: form,
-                context: context,
-                history: Array(pairs.suffix(PFML3.historyLimit)),
-                glossary: chunkGlossary
-            )
-            AppLog.write("translate chunk \(index + 1)/\(chunks.count) id=\(shortID(id)) "
-                + "chars=\(chunk.text.count) history=\(min(pairs.count, PFML3.historyLimit)) "
-                + "glossary=\(chunkGlossary.count)")
-
-            if index > 0, chunk.startsParagraph {
-                finishedPrefix += "\n\n"
-            }
-
-            var buffer = ""
-            buffer.reserveCapacity(max(64, chunk.text.utf8.count))
-            // Published once per chunk so the log shows how long the first
-            // character took (SPEC 14: PDF の処理中でも待たされないこと).
-            var loggedFirstPiece = false
-            // Publishing re-lays out and redraws the whole translation, so
-            // publishing on every streamed piece spends CPU in proportion to
-            // the model's speed rather than to what the eye can follow (SPEC
-            // 14). The first piece is published at once, so the
-            // text starts to appear as soon as the engine answers; later
-            // pieces wait for the interval.
-            var lastPublish = ContinuousClock.now - Self.publishInterval
-            for try await piece in engine.stream(request, priority: .interactive) {
-                if !loggedFirstPiece, !piece.isEmpty {
-                    loggedFirstPiece = true
-                    AppLog.write(String(
-                        format: "translate first piece id=%@ surface=%@ in %.3fs",
-                        shortID(id), surface.rawValue, CFAbsoluteTimeGetCurrent() - started
-                    ))
+    ) async throws -> IncrementalTranslationResult {
+        var engineReady = false
+        return try await IncrementalChunkTranslator.translate(
+            chunks: chunks,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: target,
+            form: form,
+            context: context,
+            glossary: glossary,
+            model: model,
+            useChunkCache: !demoRepeat,
+            lookupCache: { key in
+                self.store.cached(key: key)
+            },
+            onProgress: { completed in
+                self.mutate(surface) {
+                    if $0.translation != completed { $0.translation = completed }
                 }
-                if Task.isCancelled { throw CancellationError() }
-                buffer += piece
-                let now = ContinuousClock.now
-                guard now - lastPublish >= Self.publishInterval else { continue }
-                lastPublish = now
-                let joined = finishedPrefix.isEmpty ? buffer : (finishedPrefix + buffer)
-                mutate(surface) {
-                    if $0.translation != joined { $0.translation = joined }
+            },
+            inferChunk: { index, chunk, request, finishedPrefix in
+                if !engineReady {
+                    if !self.engine.isRunning {
+                        self.mutate(surface) {
+                            if $0.phase != .preparing { $0.phase = .preparing }
+                        }
+                    }
+                    guard await self.engine.ensureRunning() else {
+                        throw EngineStreamError.startFailed
+                    }
+                    try Task.checkCancellation()
+                    self.mutate(surface) {
+                        if $0.phase != .translating { $0.phase = .translating }
+                    }
+                    self.engine.markUsed()
+                    engineReady = true
                 }
+
+                AppLog.write("translate chunk \(index + 1)/\(chunks.count) id=\(self.shortID(id)) "
+                    + "chars=\(chunk.text.count) history=\(request.parts?.history.count ?? 0) "
+                    + "glossary=\(request.parts?.glossary.count ?? 0)")
+
+                var buffer = ""
+                buffer.reserveCapacity(max(64, chunk.text.utf8.count))
+                var loggedFirstPiece = false
+                var lastPublish = ContinuousClock.now - Self.publishInterval
+                for try await piece in self.engine.stream(request, priority: .interactive) {
+                    if !loggedFirstPiece, !piece.isEmpty {
+                        loggedFirstPiece = true
+                        AppLog.write(String(
+                            format: "translate first piece id=%@ surface=%@ in %.3fs",
+                            self.shortID(id), surface.rawValue, CFAbsoluteTimeGetCurrent() - started
+                        ))
+                    }
+                    if Task.isCancelled { throw CancellationError() }
+                    buffer += piece
+                    let now = ContinuousClock.now
+                    guard now - lastPublish >= Self.publishInterval else { continue }
+                    lastPublish = now
+                    let joined = finishedPrefix.isEmpty ? buffer : (finishedPrefix + buffer)
+                    self.mutate(surface) {
+                        if $0.translation != joined { $0.translation = joined }
+                    }
+                }
+                try Task.checkCancellation()
+                return buffer
             }
-            // A cancelled task ends the stream without throwing, so without
-            // this check the stale partial text would be published once more.
-            try Task.checkCancellation()
-            let cleaned = TranslationCleanup.clean(buffer)
-            finishedPrefix += cleaned
-            pairs.append(HistoryPair(source: chunk.text, target: cleaned))
-            let completed = finishedPrefix
-            mutate(surface) {
-                if $0.translation != completed { $0.translation = completed }
-            }
-        }
-        return pairs
+        )
     }
 
     // MARK: helpers
