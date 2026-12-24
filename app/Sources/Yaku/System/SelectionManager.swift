@@ -30,7 +30,9 @@ enum SelectionReader {
 
     /// Returns nil when the app cannot read a selection. A missing permission
     /// is checked by the caller first so it can show the right message.
-    static func capture() -> SelectionCapture? {
+    /// Runs asynchronously so the ⌘C clipboard fallback yields the main actor
+    /// instead of blocking it with `usleep`.
+    static func capture() async -> SelectionCapture? {
         guard AccessibilityPermission.isTrusted else { return nil }
         guard let focused = focusedElement() else { return nil }
         guard !isSecure(focused) else {
@@ -64,7 +66,8 @@ enum SelectionReader {
 
         // SPEC 10: fall back to ⌘C, wait at most 150ms for the pasteboard to
         // change, then put the old contents back.
-        if let text = copyFallback(from: focused) {
+        if let text = await copyFallback(from: focused) {
+            guard !Task.isCancelled else { return nil }
             let windowTitle = focusedWindowTitle(for: focused)
             let context = contextText(of: focused, range: cachedRange, frontApp: frontApp, windowTitle: windowTitle)
             AppLog.write("selection: ⌘C fallback read \(text.count) chars")
@@ -87,7 +90,7 @@ enum SelectionReader {
     /// Writes `text` over the selection (SPEC 10). Accessibility first; when
     /// the element refuses, the translation goes through the pasteboard and a
     /// synthetic ⌘V, and the old clipboard contents are restored.
-    static func replace(_ capture: SelectionCapture, with text: String) -> Bool {
+    static func replace(_ capture: SelectionCapture, with text: String) async -> Bool {
         guard isCurrentTarget(capture.element, appPID: capture.appPID) else { return false }
         let result = AXUIElementSetAttributeValue(
             capture.element,
@@ -99,7 +102,7 @@ enum SelectionReader {
             return true
         }
         AppLog.write("replace: kAXSelectedTextAttribute failed (\(result)); trying ⌘V")
-        return pasteFallback(text, into: capture)
+        return await pasteFallback(text, into: capture)
     }
 
     /// Never send a command or write into a stale capture after focus changed.
@@ -352,35 +355,47 @@ enum SelectionReader {
 
     // MARK: clipboard fallbacks
 
-    private static func copyFallback(from element: AXUIElement) -> String? {
+    private static func copyFallback(from element: AXUIElement) async -> String? {
         let pasteboard = NSPasteboard.general
         let saved = snapshot(pasteboard)
         let before = pasteboard.changeCount
+        let targetPID = pid(of: element)
 
-        guard isCurrentTarget(element, appPID: pid(of: element)),
+        guard isCurrentTarget(element, appPID: targetPID),
               sendCommand(keyCode: 0x08) else { return nil } // C
 
         var changed = false
         let started = CFAbsoluteTimeGetCurrent()
         let deadline = started + 0.15
         while CFAbsoluteTimeGetCurrent() < deadline {
+            if Task.isCancelled || !isCurrentTarget(element, appPID: targetPID) {
+                break
+            }
             if pasteboard.changeCount != before {
                 changed = true
                 break
             }
-            // Poll aggressively at 1ms for the first 20ms (when most native
-            // apps respond), then back off to 3ms up to the 150ms budget.
+            // Poll asynchronously at 2ms for the first 20ms (when most native
+            // apps respond), then 5ms up to the 150ms budget without blocking
+            // the main run loop.
             let elapsed = CFAbsoluteTimeGetCurrent() - started
-            usleep(elapsed < 0.02 ? 1_000 : 3_000)
+            let stepNs: UInt64 = elapsed < 0.02 ? 2_000_000 : 5_000_000
+            try? await Task.sleep(nanoseconds: stepNs)
         }
 
+        let observedCount = pasteboard.changeCount
         var text: String?
-        if changed {
+        if changed, !Task.isCancelled {
             text = pasteboard.string(forType: .string)
         }
-        restore(pasteboard, items: saved)
+        // Only restore if the pasteboard still holds what our synthetic ⌘C (or
+        // the pre-call state) put there; never clobber a newer user copy.
+        if pasteboard.changeCount == observedCount {
+            restore(pasteboard, items: saved)
+        }
 
-        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard !Task.isCancelled,
+              let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return text
     }
 
@@ -388,7 +403,7 @@ enum SelectionReader {
     /// pasted, so success is reported only when the field visibly changed:
     /// its value or its selection range. A field that exposes neither cannot
     /// be confirmed and is reported as not replaced (the HUD stays open).
-    private static func pasteFallback(_ text: String, into capture: SelectionCapture) -> Bool {
+    private static func pasteFallback(_ text: String, into capture: SelectionCapture) async -> Bool {
         let element = capture.element
         guard isCurrentTarget(element, appPID: capture.appPID) else { return false }
         let pasteboard = NSPasteboard.general
@@ -401,22 +416,26 @@ enum SelectionReader {
             AppLog.write("replace: could not put the translation on the pasteboard")
             return false
         }
+        let ourChangeCount = pasteboard.changeCount
 
         guard isCurrentTarget(element, appPID: capture.appPID),
               sendCommand(keyCode: 0x09) else { // V
-            restore(pasteboard, items: saved)
+            if pasteboard.changeCount == ourChangeCount {
+                restore(pasteboard, items: saved)
+            }
             AppLog.write("replace: could not post ⌘V")
             return false
         }
 
-        // Poll for a visible change instead of blindly sleeping 120ms, while
-        // still giving slow apps the full 120ms window to read the pasteboard.
+        // Poll asynchronously for a visible change instead of blocking the
+        // main thread with `usleep`, while still giving slow apps 120ms.
         let canObserveChange = before != nil || rangeBefore != nil
         var changed: Bool?
         let deadline = CFAbsoluteTimeGetCurrent() + 0.12
         if canObserveChange {
             while CFAbsoluteTimeGetCurrent() < deadline {
-                usleep(8_000)
+                try? await Task.sleep(nanoseconds: 8_000_000)
+                if Task.isCancelled { break }
                 let after = valueText(of: element)
                 let rangeAfter = selectedRange(of: element)
                 if let before, let after, before != after {
@@ -429,21 +448,23 @@ enum SelectionReader {
                     break
                 }
             }
-            if changed == nil {
+            if changed == nil, !Task.isCancelled {
                 let after = valueText(of: element)
                 let rangeAfter = selectedRange(of: element)
                 if let before, let after { changed = before != after }
                 if changed != true, let rangeBefore, let rangeAfter {
                     changed = rangeBefore.location != rangeAfter.location || rangeBefore.length != rangeAfter.length
                 }
-            } else {
+            } else if changed == true {
                 // Brief grace period before restoring the previous pasteboard.
-                usleep(12_000)
+                try? await Task.sleep(nanoseconds: 12_000_000)
             }
         } else {
-            usleep(120_000)
+            try? await Task.sleep(nanoseconds: 120_000_000)
         }
-        restore(pasteboard, items: saved)
+        if pasteboard.changeCount == ourChangeCount {
+            restore(pasteboard, items: saved)
+        }
 
         guard let changed else {
             AppLog.write("replace: ⌘V sent but the field exposes nothing to confirm it; not reported as replaced")

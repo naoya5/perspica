@@ -29,6 +29,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var workspaceObserver: NSObjectProtocol?
     private var screenObserver: NSObjectProtocol?
     private var shortcutObserver: NSObjectProtocol?
+    /// In-flight async selection capture for ⌃⌥J so a repeated press cancels
+    /// any pending clipboard fallback instead of stacking them.
+    private var selectionCaptureTask: Task<Void, Never>?
     /// The job the island is currently showing, so the start transition is
     /// noticed once.
     private var notchJobID: UUID?
@@ -570,13 +573,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppLog.write("hud: no accessibility permission")
             return
         }
-        guard let capture = SelectionReader.capture() else {
-            hud.showNoSelection()
-            return
+        selectionCaptureTask?.cancel()
+        selectionCaptureTask = Task { [weak self] in
+            guard let self else { return }
+            let capture = await SelectionReader.capture()
+            guard !Task.isCancelled else { return }
+            guard let capture else {
+                self.hud.showNoSelection()
+                return
+            }
+            self.hud.show(capture: capture, anchor: capture.bounds)
+            let elapsed = (CFAbsoluteTimeGetCurrent() - started) * 1000
+            AppLog.write(String(format: "hud shown %.1fms after hotkey", elapsed))
         }
-        hud.show(capture: capture, anchor: capture.bounds)
-        let elapsed = (CFAbsoluteTimeGetCurrent() - started) * 1000
-        AppLog.write(String(format: "hud shown %.1fms after hotkey", elapsed))
     }
 
     /// ⌃⌥O: pick a region, read it and lay the translation over the screen

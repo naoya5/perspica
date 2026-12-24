@@ -87,9 +87,13 @@ final class HUDController {
     private var window: HUDWindow?
     private var anchor: CGRect?
     private var noticeTask: Task<Void, Never>?
+    private var replaceTask: Task<Void, Never>?
 
     init(coordinator: TranslationCoordinator) {
         self.coordinator = coordinator
+        coordinator.onPendingHUDReplace = { [weak self] in
+            self?.replaceSelection()
+        }
     }
 
     var isVisible: Bool { model.isVisible }
@@ -164,6 +168,8 @@ final class HUDController {
     func hide(reason: String) {
         noticeTask?.cancel()
         noticeTask = nil
+        replaceTask?.cancel()
+        replaceTask = nil
         guard model.isVisible else { return }
         model.isVisible = false
         model.textContentHeight = 0
@@ -179,10 +185,24 @@ final class HUDController {
 
     func replaceSelection() {
         guard let capture else { return }
+        // Quick Win: never replace the user's selection with stale or partial
+        // text while a translation is still streaming; queue replacement until
+        // the current translation settles.
+        if coordinator.hud.phase == .preparing || coordinator.hud.phase == .translating {
+            coordinator.scheduleHUDReplaceWhenDone()
+            return
+        }
+        guard coordinator.hud.phase == .done else { return }
         let text = coordinator.hud.translation
         guard !text.isEmpty else { return }
-        if SelectionReader.replace(capture, with: text) {
-            hide(reason: "replaced")
+        guard replaceTask == nil else { return }
+        replaceTask = Task { [weak self] in
+            defer { self?.replaceTask = nil }
+            let replaced = await SelectionReader.replace(capture, with: text)
+            guard !Task.isCancelled, let self else { return }
+            if replaced {
+                self.hide(reason: "replaced")
+            }
         }
     }
 
