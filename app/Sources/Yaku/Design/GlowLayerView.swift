@@ -7,12 +7,9 @@ import QuartzCore
 /// A `TimelineView` inside the panel's `NSHostingView` made the hosting view
 /// re-render on every tick, which measured 9–13% CPU on its own (a bare
 /// `TimelineView` returning `Color.clear` cost 9.2%). The light is only an
-/// outline, so it belongs on a GPU-composited layer: a conic gradient masked by
-/// a rounded-rect stroke, with the gradient rotating and the mask fixed.
-///
-/// The 18px halo from SPEC 6.5 is approximated by four concentric strokes of
-/// decreasing opacity. A real gaussian blur would have to run per frame and
-/// would put the cost back where it was.
+/// outline, so it belongs on a GPU-composited layer: a single rotating conic
+/// gradient inside a fixed container, masked by concentric continuous-corner
+/// border rings so GPU gradient work stays flat regardless of halo smoothness.
 final class GlowLayerView: NSView {
     /// (line width, opacity) from the crisp edge outwards. Many thin rings with
     /// a smooth falloff stand in for SPEC 6.5's 18px blur at 35%: a real blur
@@ -38,17 +35,27 @@ final class GlowLayerView: NSView {
             return CGColor(srgbRed: red, green: green, blue: blue, alpha: 1)
         }
 
-    private var containers: [CALayer] = []
-    private var gradients: [CAGradientLayer] = []
-    private var masks: [CAShapeLayer] = []
+    /// Tuned to match SwiftUI's `.spring(response: 0.34, dampingFraction: 0.84)`.
+    private static let layoutResponse: Double = 0.34
+    private static let layoutDampingFraction: Double = 0.84
+
+    private var container: CALayer?
+    private var gradient: CAGradientLayer?
+    private var maskLayer: CALayer?
+    private var ringLayers: [CALayer] = []
 
     private var cornerRadius: CGFloat = 24
     private var cycleSeconds: Double = 2.4
     private var reduceMotion = false
+    private var lastBounds: CGRect = .zero
+    private var lastCornerRadius: CGFloat = 24
     private(set) var isGlowing = false
 
     private static let rotationKey = "yaku.glow.rotation"
     private static let pulseKey = "yaku.glow.pulse"
+    private static let boundsKey = "yaku.glow.bounds"
+    private static let positionKey = "yaku.glow.position"
+    private static let cornerRadiusKey = "yaku.glow.cornerRadius"
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -68,35 +75,48 @@ final class GlowLayerView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     private func setUpLayersIfNeeded() {
-        guard containers.isEmpty, let host = layer else { return }
+        guard container == nil, let host = layer else { return }
+
+        // The gradient rotates; the mask it is clipped to must not. The mask
+        // therefore lives on a fixed container and the single gradient is a
+        // child of it so the light stays on the panel's edge.
+        let container = CALayer()
+        container.masksToBounds = false
+
+        let maskLayer = CALayer()
+        maskLayer.backgroundColor = nil
+        maskLayer.isOpaque = false
+        let white = CGColor(gray: 1, alpha: 1)
+
+        var ringLayers: [CALayer] = []
+        ringLayers.reserveCapacity(Self.rings.count)
         for ring in Self.rings {
-            // The gradient rotates; the shape it is clipped to must not. The
-            // mask therefore lives on a fixed container and the gradient is a
-            // child of it — an earlier version masked the gradient directly, so
-            // the mask turned with it and the light swept out as a rotating
-            // square instead of staying on the panel's edge.
-            let container = CALayer()
-            container.opacity = Float(ring.opacity)
-
-            let mask = CAShapeLayer()
-            mask.fillColor = nil
-            mask.strokeColor = CGColor(gray: 1, alpha: 1)
-            mask.lineWidth = ring.width
-            container.mask = mask
-
-            let gradient = CAGradientLayer()
-            gradient.type = .conic
-            gradient.colors = Self.colors
-            gradient.locations = [0, 0.25, 0.5, 0.75, 1]
-            gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
-            gradient.endPoint = CGPoint(x: 0.5, y: 0)
-            container.addSublayer(gradient)
-
-            host.addSublayer(container)
-            containers.append(container)
-            gradients.append(gradient)
-            masks.append(mask)
+            // CALayer borders expand inward from the layer's bounds and follow
+            // `.continuous` corners, matching SwiftUI's Liquid Glass shape.
+            let ringLayer = CALayer()
+            ringLayer.backgroundColor = nil
+            ringLayer.borderColor = white
+            ringLayer.borderWidth = ring.width
+            ringLayer.cornerCurve = .continuous
+            ringLayer.opacity = Float(ring.opacity)
+            maskLayer.addSublayer(ringLayer)
+            ringLayers.append(ringLayer)
         }
+        container.mask = maskLayer
+
+        let gradient = CAGradientLayer()
+        gradient.type = .conic
+        gradient.colors = Self.colors
+        gradient.locations = [0, 0.25, 0.5, 0.75, 1]
+        gradient.startPoint = CGPoint(x: 0.5, y: 0.5)
+        gradient.endPoint = CGPoint(x: 0.5, y: 0)
+        container.addSublayer(gradient)
+
+        host.addSublayer(container)
+        self.container = container
+        self.gradient = gradient
+        self.maskLayer = maskLayer
+        self.ringLayers = ringLayers
     }
 
     /// Applies the current state. `active` fades the light in or out; the other
@@ -127,6 +147,7 @@ final class GlowLayerView: NSView {
             setAlpha(0, duration: 0.4, timing: .easeOut) { [weak self] in
                 guard let self, !self.isGlowing else { return }
                 self.removeAnimations()
+                self.lastBounds = .zero
                 self.isHidden = true
             }
         }
@@ -134,40 +155,90 @@ final class GlowLayerView: NSView {
 
     override func layout() {
         super.layout()
-        guard !isHidden, !gradients.isEmpty else { return }
+        guard !isHidden,
+              let container,
+              let gradient,
+              let maskLayer
+        else { return }
         let bounds = self.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
 
-        // The shape's height animates in SwiftUI over 0.16s; the mask paths and
-        // frames animate with it so the light does not jump as text arrives.
+        let targetRadius = max(cornerRadius, 0)
+        guard bounds != lastBounds || targetRadius != lastCornerRadius else { return }
+
+        // Avoid flying in from `.zero` on the first layout, and skip spring
+        // transitions when Reduce Motion is enabled.
+        let shouldAnimate = !reduceMotion && lastBounds.width > 0 && lastBounds.height > 0
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        // The rotating gradient must cover the container at every angle, so it
+        // is a square as wide as the container's diagonal.
+        let side = (bounds.width * bounds.width + bounds.height * bounds.height).squareRoot() * 1.05
+        let gradientBounds = CGRect(x: 0, y: 0, width: side, height: side)
+
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.16)
-        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-        for (index, gradient) in gradients.enumerated() {
-            let container = containers[index]
-            container.frame = bounds
-            let inset = Self.rings[index].width / 2
-            masks[index].frame = bounds
-            masks[index].path = CGPath(
-                roundedRect: bounds.insetBy(dx: inset, dy: inset),
-                cornerWidth: max(cornerRadius - inset, 0),
-                cornerHeight: max(cornerRadius - inset, 0),
-                transform: nil
-            )
-            // The rotating gradient must cover the container at every angle, so
-            // it is a square as wide as the container's diagonal.
-            let side = (bounds.width * bounds.width + bounds.height * bounds.height).squareRoot() * 1.05
-            gradient.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            gradient.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            container.opacity = Float(Self.rings[index].opacity)
+        CATransaction.setDisableActions(true)
+
+        animateFrame(of: container, toBounds: bounds, position: center, animated: shouldAnimate)
+        animateFrame(of: maskLayer, toBounds: bounds, position: center, animated: shouldAnimate)
+
+        for ringLayer in ringLayers {
+            animateFrame(of: ringLayer, toBounds: bounds, position: center, animated: shouldAnimate)
+            animateCornerRadius(of: ringLayer, to: targetRadius, animated: shouldAnimate)
         }
+
+        animateFrame(of: gradient, toBounds: gradientBounds, position: center, animated: shouldAnimate)
+
         CATransaction.commit()
+
+        lastBounds = bounds
+        lastCornerRadius = targetRadius
+    }
+
+    private func animateFrame(of target: CALayer, toBounds bounds: CGRect, position: CGPoint, animated: Bool) {
+        if animated {
+            let fromBounds = target.presentation()?.bounds ?? target.bounds
+            let fromPosition = target.presentation()?.position ?? target.position
+            target.add(makeSpringAnimation(keyPath: "bounds", from: fromBounds, to: bounds), forKey: Self.boundsKey)
+            target.add(makeSpringAnimation(keyPath: "position", from: fromPosition, to: position), forKey: Self.positionKey)
+        } else {
+            target.removeAnimation(forKey: Self.boundsKey)
+            target.removeAnimation(forKey: Self.positionKey)
+        }
+        target.bounds = bounds
+        target.position = position
+    }
+
+    private func animateCornerRadius(of target: CALayer, to radius: CGFloat, animated: Bool) {
+        if animated && target.cornerRadius != radius {
+            let fromRadius = target.presentation()?.cornerRadius ?? target.cornerRadius
+            target.add(
+                makeSpringAnimation(keyPath: "cornerRadius", from: fromRadius, to: radius),
+                forKey: Self.cornerRadiusKey
+            )
+        } else if !animated {
+            target.removeAnimation(forKey: Self.cornerRadiusKey)
+        }
+        target.cornerRadius = radius
+    }
+
+    private func makeSpringAnimation(keyPath: String, from: Any, to: Any) -> CASpringAnimation {
+        let animation = CASpringAnimation(keyPath: keyPath)
+        let mass: CGFloat = 1
+        let omega = 2 * CGFloat.pi / Self.layoutResponse
+        animation.mass = mass
+        animation.stiffness = mass * omega * omega
+        animation.damping = 2 * Self.layoutDampingFraction * omega * mass
+        animation.initialVelocity = 0
+        animation.fromValue = from
+        animation.toValue = to
+        animation.duration = animation.settlingDuration
+        return animation
     }
 
     private func updateAnimations() {
         needsLayout = true
 
-        for gradient in gradients {
+        if let gradient {
             if reduceMotion {
                 gradient.removeAnimation(forKey: Self.rotationKey)
                 gradient.transform = CATransform3DIdentity
@@ -184,6 +255,7 @@ final class GlowLayerView: NSView {
         }
 
         if reduceMotion {
+            removeLayoutAnimations()
             // Reduce motion: no rotation, only a change in brightness (SPEC 6.5).
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 0.75
@@ -198,11 +270,24 @@ final class GlowLayerView: NSView {
         }
     }
 
-    private func removeAnimations() {
-        for gradient in gradients {
-            gradient.removeAnimation(forKey: Self.rotationKey)
-            gradient.transform = CATransform3DIdentity
+    private func removeLayoutAnimations() {
+        container?.removeAnimation(forKey: Self.boundsKey)
+        container?.removeAnimation(forKey: Self.positionKey)
+        maskLayer?.removeAnimation(forKey: Self.boundsKey)
+        maskLayer?.removeAnimation(forKey: Self.positionKey)
+        gradient?.removeAnimation(forKey: Self.boundsKey)
+        gradient?.removeAnimation(forKey: Self.positionKey)
+        for ringLayer in ringLayers {
+            ringLayer.removeAnimation(forKey: Self.boundsKey)
+            ringLayer.removeAnimation(forKey: Self.positionKey)
+            ringLayer.removeAnimation(forKey: Self.cornerRadiusKey)
         }
+    }
+
+    private func removeAnimations() {
+        gradient?.removeAnimation(forKey: Self.rotationKey)
+        gradient?.transform = CATransform3DIdentity
+        removeLayoutAnimations()
         layer?.removeAnimation(forKey: Self.pulseKey)
     }
 
@@ -231,5 +316,4 @@ final class GlowLayerView: NSView {
         layer.add(animation, forKey: "yaku.glow.fade")
         CATransaction.commit()
     }
-
 }
