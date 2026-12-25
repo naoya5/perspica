@@ -67,16 +67,19 @@ enum OverlayPickerPlacement {
 
 /// Finds the window under the cursor (SPEC 4.6 の 1).
 enum OverlayWindowFinder {
-    /// The frontmost ordinary window containing `point`, in global CoreGraphics
-    /// coordinates (top-left origin). Our own windows and the desktop are left
-    /// out, as are the tiny helper windows that would make a useless selection.
-    static func window(under point: CGPoint) -> CGRect? {
+    /// Captures visible ordinary windows in front-to-back order, in global
+    /// CoreGraphics coordinates (top-left origin). Our own windows and the
+    /// desktop are left out, as are the tiny helper windows that would make a
+    /// useless selection.
+    static func snapshot() -> [CGRect] {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
-        ) as? [[String: Any]] else { return nil }
+        ) as? [[String: Any]] else { return [] }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        var rects: [CGRect] = []
+        rects.reserveCapacity(list.count)
         for entry in list {
             guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
             if let pid = entry[kCGWindowOwnerPID as String] as? Int32, pid == ownPID { continue }
@@ -86,9 +89,19 @@ enum OverlayWindowFinder {
                   let width = bounds["Width"] as? Double, let height = bounds["Height"] as? Double
             else { continue }
             guard width >= 40, height >= 40 else { continue }
-            let rect = CGRect(x: x, y: y, width: width, height: height)
-            if rect.contains(point) { return rect }
+            rects.append(CGRect(x: x, y: y, width: width, height: height))
         }
-        return nil
+        return rects
+    }
+
+    /// The frontmost window in `windows` containing `point`.
+    static func window(under point: CGPoint, in windows: [CGRect]) -> CGRect? {
+        windows.first { $0.contains(point) }
+    }
+
+    /// The frontmost ordinary window containing `point`, in global CoreGraphics
+    /// coordinates (top-left origin).
+    static func window(under point: CGPoint) -> CGRect? {
+        window(under: point, in: snapshot())
     }
 }

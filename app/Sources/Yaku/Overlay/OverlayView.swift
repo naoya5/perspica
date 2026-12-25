@@ -560,17 +560,21 @@ private struct OverlayBlockView: View {
         let hairlineOpacity = AppearanceOverrides.increaseContrast ? 0.55 : 0.22
 
         ZStack(alignment: .topTrailing) {
-            Text(text)
-                .font(.system(size: fontSize, weight: block.isBold ? .bold : .regular))
-                .foregroundStyle(block.textColor.color)
-                .multilineTextAlignment(.leading)
-                .lineLimit(nil)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(width: width, height: height, alignment: .topLeading)
-                .clipped()
-                .padding(.horizontal, 2)
-                .padding(.vertical, 1)
-                .background(block.background.color, in: .rect(cornerRadius: 4, style: .continuous))
+            ZStack(alignment: .topLeading) {
+                Text(text)
+                    .font(.system(size: fontSize, weight: block.isBold ? .bold : .regular))
+                    .foregroundStyle(block.textColor.color)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .id(effectiveShowSource)
+                    .transition(.opacity)
+            }
+            .frame(width: width, height: height, alignment: .topLeading)
+            .clipped()
+            .padding(.horizontal, 2)
+            .padding(.vertical, 1)
+            .background(block.background.color, in: .rect(cornerRadius: 4, style: .continuous))
                 .overlay {
                     if interactiveCard && (isHovered || isPeekingSource) {
                         RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -594,6 +598,7 @@ private struct OverlayBlockView: View {
         }
         .frame(width: width + 4, height: height + 2, alignment: .topLeading)
         .opacity(visible ? 1 : 0)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.10), value: showSource)
         .onHover { hovering in
             if reduceMotion {
                 isHovered = hovering

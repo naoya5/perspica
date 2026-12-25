@@ -52,7 +52,7 @@ struct PanelRootView: View {
             if coordinator.panel.phase == .translating || reduceMotion {
                 model.contentHeight = new
             } else {
-                withAnimation(.easeOut(duration: 0.16)) { model.contentHeight = new }
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { model.contentHeight = new }
             }
         }
         .onChange(of: model.focusRequest) { _, _ in
@@ -647,6 +647,17 @@ struct PanelRootView: View {
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .animation(.snappy(duration: 0.25), value: elapsed)
+        } else if let progress = coordinator.panel.chunkProgress {
+            // A long text streams chunk by chunk: show how far along it is
+            // instead of an empty status line.
+            Text("\(progress.current) / \(progress.total) 段落目を翻訳中")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .animation(.snappy(duration: 0.25), value: progress)
         } else {
             Color.clear.frame(height: 1)
         }
@@ -727,6 +738,7 @@ struct ProgressThinBar: View {
                 Capsule()
                     .fill(LinearGradient(colors: Palette.glow, startPoint: .leading, endPoint: .trailing))
                     .frame(width: max(0, geometry.size.width * min(max(value, 0), 1)))
+                    .animation(AppearanceOverrides.reduceMotion ? nil : .easeOut(duration: 0.25), value: value)
             }
         }
         .frame(height: 3)

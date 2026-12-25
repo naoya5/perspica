@@ -84,14 +84,36 @@ public actor EngineSlots {
     }
 
     public let capacity: Int
-    private var running: Set<UInt64> = []
+    /// Slots held back from background work (`.pdf` and `.screen`) so an
+    /// interactive request (HUD, panel, manager) does not wait behind full
+    /// background saturation.
+    public let interactiveReserve: Int
+    private var running: [UInt64: EnginePriority] = [:]
+    private var backgroundRunning = 0
     private var pdfWaiters = Queue()
     private var screenWaiters = Queue()
     private var interactiveWaiters = Queue()
     private var nextID: UInt64 = 0
 
-    public init(capacity: Int = 4) {
-        self.capacity = max(1, capacity)
+    public init(capacity: Int = 4, interactiveReserve: Int = 0) {
+        let cap = max(1, capacity)
+        self.capacity = cap
+        // Never starve background work completely: at least 1 slot remains
+        // usable by `.screen` / `.pdf`.
+        self.interactiveReserve = min(max(0, interactiveReserve), cap - 1)
+    }
+
+    private var backgroundLimit: Int { capacity - interactiveReserve }
+
+    private func canRun(_ priority: EnginePriority) -> Bool {
+        guard running.count < capacity else { return false }
+        if priority == .interactive { return true }
+        return backgroundRunning < backgroundLimit
+    }
+
+    private func insertRunning(id: UInt64, priority: EnginePriority) {
+        running[id] = priority
+        if priority != .interactive { backgroundRunning += 1 }
     }
 
     public var inFlight: Int { running.count }
@@ -119,8 +141,8 @@ public actor EngineSlots {
         nextID += 1
         let id = nextID
         if Task.isCancelled { throw CancellationError() }
-        if running.count < capacity, !hasWaiter(atLeast: priority) {
-            running.insert(id)
+        if canRun(priority), !hasWaiter(atLeast: priority) {
+            insertRunning(id: id, priority: priority)
             return Ticket(id: id, priority: priority)
         }
         return try await withTaskCancellationHandler {
@@ -141,7 +163,10 @@ public actor EngineSlots {
     }
 
     public func release(_ ticket: Ticket) {
-        guard running.remove(ticket.id) != nil else { return }
+        guard let removed = running.removeValue(forKey: ticket.id) else { return }
+        if removed != .interactive {
+            backgroundRunning = max(0, backgroundRunning - 1)
+        }
         grant()
     }
 
@@ -160,15 +185,15 @@ public actor EngineSlots {
             let next: Waiter?
             if let waiter = interactiveWaiters.popFirst() {
                 next = waiter
-            } else if let waiter = screenWaiters.popFirst() {
+            } else if backgroundRunning < backgroundLimit, let waiter = screenWaiters.popFirst() {
                 next = waiter
-            } else if let waiter = pdfWaiters.popFirst() {
+            } else if backgroundRunning < backgroundLimit, let waiter = pdfWaiters.popFirst() {
                 next = waiter
             } else {
                 break
             }
             if let waiter = next {
-                running.insert(waiter.id)
+                insertRunning(id: waiter.id, priority: waiter.priority)
                 waiter.continuation.resume(returning: Ticket(id: waiter.id, priority: waiter.priority))
             }
         }

@@ -87,9 +87,14 @@ final class HUDController {
     private var window: HUDWindow?
     private var anchor: CGRect?
     private var noticeTask: Task<Void, Never>?
+    private var replaceTask: Task<Void, Never>?
+    private var clearTask: Task<Void, Never>?
 
     init(coordinator: TranslationCoordinator) {
         self.coordinator = coordinator
+        coordinator.onPendingHUDReplace = { [weak self] in
+            self?.replaceSelection()
+        }
     }
 
     var isVisible: Bool { model.isVisible }
@@ -145,6 +150,8 @@ final class HUDController {
     private func showNotice(_ notice: HUDNotice, autoHideAfter: TimeInterval?) {
         noticeTask?.cancel()
         noticeTask = nil
+        clearTask?.cancel()
+        clearTask = nil
         coordinator.dismissHUD()
         capture = nil
         model.canReplace = false
@@ -164,13 +171,24 @@ final class HUDController {
     func hide(reason: String) {
         noticeTask?.cancel()
         noticeTask = nil
+        replaceTask?.cancel()
+        replaceTask = nil
+        clearTask?.cancel()
+        clearTask = nil
         guard model.isVisible else { return }
         model.isVisible = false
-        model.textContentHeight = 0
         window?.ignoresMouseEvents = true
         window?.resignKey()
         capture = nil
-        coordinator.dismissHUD()
+        // Cancel work immediately, but keep the text on screen until the
+        // 0.16s fade-out finishes so the glass does not flash empty.
+        coordinator.cancelHUDRequest()
+        clearTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self, !self.model.isVisible else { return }
+            self.coordinator.clearHUDState()
+            self.clearTask = nil
+        }
         onVisibilityChanged?(false)
         AppLog.write("hud hide (\(reason))")
     }
@@ -179,10 +197,24 @@ final class HUDController {
 
     func replaceSelection() {
         guard let capture else { return }
+        // Quick Win: never replace the user's selection with stale or partial
+        // text while a translation is still streaming; queue replacement until
+        // the current translation settles.
+        if coordinator.hud.phase == .preparing || coordinator.hud.phase == .translating {
+            coordinator.scheduleHUDReplaceWhenDone()
+            return
+        }
+        guard coordinator.hud.phase == .done else { return }
         let text = coordinator.hud.translation
         guard !text.isEmpty else { return }
-        if SelectionReader.replace(capture, with: text) {
-            hide(reason: "replaced")
+        guard replaceTask == nil else { return }
+        replaceTask = Task { [weak self] in
+            defer { self?.replaceTask = nil }
+            let replaced = await SelectionReader.replace(capture, with: text)
+            guard !Task.isCancelled, let self else { return }
+            if replaced {
+                self.hide(reason: "replaced")
+            }
         }
     }
 
@@ -197,6 +229,8 @@ final class HUDController {
     // MARK: window
 
     private func present() {
+        clearTask?.cancel()
+        clearTask = nil
         let window = makeWindowIfNeeded()
         position()
         model.isVisible = true
@@ -274,7 +308,16 @@ final class HUDController {
             x: shapeX - HUDLayout.shadowMargin,
             y: shapeTop - HUDLayout.windowHeight
         )
-        window.setFrame(CGRect(origin: origin, size: HUDLayout.windowSize), display: true)
+        let targetFrame = CGRect(origin: origin, size: HUDLayout.windowSize)
+        let current = window.frame
+        if abs(current.origin.x - targetFrame.origin.x) <= 0.5
+            && abs(current.origin.y - targetFrame.origin.y) <= 0.5
+            && abs(current.size.width - targetFrame.size.width) <= 0.5
+            && abs(current.size.height - targetFrame.size.height) <= 0.5
+        {
+            return
+        }
+        window.setFrame(targetFrame, display: true)
         AppLog.write(String(
             format: "hud position anchor=%@ height=%.0f shapeTop=%.0f x=%.0f",
             String(describing: anchor), height, shapeTop, shapeX
