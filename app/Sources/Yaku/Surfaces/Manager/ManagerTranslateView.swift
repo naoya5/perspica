@@ -9,7 +9,6 @@ struct ManagerTranslateView: View {
     @Bindable var model: ManagerModel
 
     @Namespace private var formNamespace
-    @State private var reveal = TextRevealDriver()
     @State private var copied = false
 
     private static let translationFontSize: CGFloat = 17
@@ -28,12 +27,6 @@ struct ManagerTranslateView: View {
         }
         .navigationTitle("翻訳")
         .toolbar { toolbarContent }
-        .onChange(of: coordinator.manager.translation) { _, new in
-            reveal.update(count: new.count)
-        }
-        .onAppear {
-            reveal.finish(to: coordinator.manager.translation.count)
-        }
         .copiedMark(count: coordinator.manager.copyCount, copied: $copied)
     }
 
@@ -105,6 +98,15 @@ struct ManagerTranslateView: View {
             translationBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .designCard(padding: Design.Space.m)
+                .overlay {
+                    ProcessingGlowOverlay(
+                        active: coordinator.manager.phase == .translating
+                            || coordinator.manager.phase == .preparing,
+                        cornerRadius: Design.Radius.card,
+                        cycleSeconds: coordinator.manager.phase == .preparing ? 4 : 2.4
+                    )
+                    .allowsHitTesting(false)
+                }
 
             // Under the card, opposite the source pane's "⌘↩ で訳す": in the
             // header it pushed the copy button off the edge and wrapped onto
@@ -125,8 +127,15 @@ struct ManagerTranslateView: View {
     /// Always one line of text, so the card keeps the same height before and
     /// after the first translation.
     private var elapsedSummary: String {
-        guard let elapsed = coordinator.manager.elapsed else { return "この Mac の中で処理" }
-        return String(format: "%.2f 秒 · %@ · この Mac の中で処理", elapsed, coordinator.modelDisplayName)
+        if let elapsed = coordinator.manager.elapsed {
+            return String(format: "%.2f 秒 · %@ · この Mac の中で処理", elapsed, coordinator.modelDisplayName)
+        }
+        // A long text streams chunk by chunk: show how far along it is instead
+        // of only saying where it is processed.
+        if let progress = coordinator.manager.chunkProgress {
+            return "\(progress.current) / \(progress.total) 段落目を翻訳中 · この Mac の中で処理"
+        }
+        return "この Mac の中で処理"
     }
 
     @ViewBuilder
@@ -144,23 +153,15 @@ struct ManagerTranslateView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         case .translating, .done:
             ScrollView {
-                Text(coordinator.manager.translation)
-                    .font(.system(size: Self.translationFontSize))
-                    .lineSpacing(Self.translationLineSpacing)
-                    .textRenderer(FadeInTextRenderer(revealed: reveal.revealed))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                StreamedTranslationText(
+                    state: coordinator.manager,
+                    visible: true,
+                    fontSize: Self.translationFontSize,
+                    lineSpacing: Self.translationLineSpacing
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .defaultScrollAnchor(.top)
-            .overlay {
-                ProcessingGlowOverlay(
-                    active: coordinator.manager.phase == .translating
-                        || coordinator.manager.phase == .preparing,
-                    cornerRadius: 10,
-                    cycleSeconds: 2.4
-                )
-                .allowsHitTesting(false)
-            }
         case .failed(let failure):
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: Design.Space.s) {

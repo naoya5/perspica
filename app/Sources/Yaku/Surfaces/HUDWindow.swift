@@ -88,6 +88,7 @@ final class HUDController {
     private var anchor: CGRect?
     private var noticeTask: Task<Void, Never>?
     private var replaceTask: Task<Void, Never>?
+    private var clearTask: Task<Void, Never>?
 
     init(coordinator: TranslationCoordinator) {
         self.coordinator = coordinator
@@ -149,6 +150,8 @@ final class HUDController {
     private func showNotice(_ notice: HUDNotice, autoHideAfter: TimeInterval?) {
         noticeTask?.cancel()
         noticeTask = nil
+        clearTask?.cancel()
+        clearTask = nil
         coordinator.dismissHUD()
         capture = nil
         model.canReplace = false
@@ -170,13 +173,22 @@ final class HUDController {
         noticeTask = nil
         replaceTask?.cancel()
         replaceTask = nil
+        clearTask?.cancel()
+        clearTask = nil
         guard model.isVisible else { return }
         model.isVisible = false
-        model.textContentHeight = 0
         window?.ignoresMouseEvents = true
         window?.resignKey()
         capture = nil
-        coordinator.dismissHUD()
+        // Cancel work immediately, but keep the text on screen until the
+        // 0.16s fade-out finishes so the glass does not flash empty.
+        coordinator.cancelHUDRequest()
+        clearTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self, !self.model.isVisible else { return }
+            self.coordinator.clearHUDState()
+            self.clearTask = nil
+        }
         onVisibilityChanged?(false)
         AppLog.write("hud hide (\(reason))")
     }
@@ -217,6 +229,8 @@ final class HUDController {
     // MARK: window
 
     private func present() {
+        clearTask?.cancel()
+        clearTask = nil
         let window = makeWindowIfNeeded()
         position()
         model.isVisible = true
@@ -294,7 +308,16 @@ final class HUDController {
             x: shapeX - HUDLayout.shadowMargin,
             y: shapeTop - HUDLayout.windowHeight
         )
-        window.setFrame(CGRect(origin: origin, size: HUDLayout.windowSize), display: true)
+        let targetFrame = CGRect(origin: origin, size: HUDLayout.windowSize)
+        let current = window.frame
+        if abs(current.origin.x - targetFrame.origin.x) <= 0.5
+            && abs(current.origin.y - targetFrame.origin.y) <= 0.5
+            && abs(current.size.width - targetFrame.size.width) <= 0.5
+            && abs(current.size.height - targetFrame.size.height) <= 0.5
+        {
+            return
+        }
+        window.setFrame(targetFrame, display: true)
         AppLog.write(String(
             format: "hud position anchor=%@ height=%.0f shapeTop=%.0f x=%.0f",
             String(describing: anchor), height, shapeTop, shapeX

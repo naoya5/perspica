@@ -631,15 +631,18 @@ final class OverlayTranslator {
     private func prepare(items: [QueueItem]) {
         var keys: [String] = []
         keys.reserveCapacity(items.count)
+        // One context for the whole screen, not one per block: identical
+        // prefixes let `llama-server` reuse the K/V of the earlier blocks of
+        // the same capture across its parallel slots (`cache_prompt`).
+        let sharedContext = OverlayContext.sharedContext(in: readingOrderTexts)
         for item in items {
-            let context = OverlayContext.context(forIndex: item.readingIndex, in: readingOrderTexts)
             let glossary = GlossaryFilter.relevant(glossaryPairs, in: item.block.text)
             let normalized = item.block.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let glossaryTag = glossary.map { "\($0.source)=\($0.target)" }.joined(separator: "\u{1F}")
             let value = Prepared(
-                context: context.isEmpty ? nil : context,
+                context: sharedContext.isEmpty ? nil : sharedContext,
                 glossary: glossary,
-                cacheKey: CacheKey.key(source: item.block.text, context: context.isEmpty ? nil : context,
+                cacheKey: CacheKey.key(source: item.block.text, context: sharedContext.isEmpty ? nil : sharedContext,
                                        glossary: glossary, sourceLanguage: sourceLanguage,
                                        targetLanguage: target, form: form, model: model),
                 dedupKey: "\(normalized)\u{1E}\(glossaryTag)"

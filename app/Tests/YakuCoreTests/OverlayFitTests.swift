@@ -309,4 +309,35 @@ struct OverlayContextTests {
     func limitConstant() {
         #expect(OverlayContext.limit == 600)
     }
+
+    @Test("the shared context is the same for every block of a screen")
+    func sharedContext() {
+        // One prefix for the whole capture, so the engine's prompt cache hits
+        // across the blocks of the same screen.
+        let texts = ["Alpha.", "Beta.", "Gamma."]
+        #expect(OverlayContext.sharedContext(in: texts) == "Alpha. Beta. Gamma.")
+        #expect(OverlayContext.sharedContext(in: texts) == OverlayContext.sharedContext(in: texts))
+    }
+
+    @Test("the shared context skips blank blocks")
+    func sharedContextBlanksSkipped() {
+        let texts = ["First.", "   ", "", "\n", "Third."]
+        #expect(OverlayContext.sharedContext(in: texts) == "First. Third.")
+    }
+
+    @Test("the shared context stops at maxCharacters")
+    func sharedContextLimited() {
+        let texts = ["0123456789", "abcdefghij", "ABCDEFGHIJ"]
+        #expect(OverlayContext.sharedContext(in: texts, maxCharacters: 12) == "0123456789 a")
+        #expect(OverlayContext.sharedContext(in: texts, maxCharacters: 0) == "")
+        // The default ceiling is the specification's 600 characters.
+        let long = String(repeating: "x", count: 900)
+        #expect(OverlayContext.sharedContext(in: [long]).count == OverlayContext.limit)
+    }
+
+    @Test("a screen with no text has an empty shared context")
+    func sharedContextEmpty() {
+        #expect(OverlayContext.sharedContext(in: []) == "")
+        #expect(OverlayContext.sharedContext(in: ["  ", "\n"]) == "")
+    }
 }
