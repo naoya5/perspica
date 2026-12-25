@@ -127,8 +127,15 @@ struct ManagerTranslateView: View {
     /// Always one line of text, so the card keeps the same height before and
     /// after the first translation.
     private var elapsedSummary: String {
-        guard let elapsed = coordinator.manager.elapsed else { return "この Mac の中で処理" }
-        return String(format: "%.2f 秒 · %@ · この Mac の中で処理", elapsed, coordinator.modelDisplayName)
+        if let elapsed = coordinator.manager.elapsed {
+            return String(format: "%.2f 秒 · %@ · この Mac の中で処理", elapsed, coordinator.modelDisplayName)
+        }
+        // A long text streams chunk by chunk: show how far along it is instead
+        // of only saying where it is processed.
+        if let progress = coordinator.manager.chunkProgress {
+            return "\(progress.current) / \(progress.total) 段落目を翻訳中 · この Mac の中で処理"
+        }
+        return "この Mac の中で処理"
     }
 
     @ViewBuilder

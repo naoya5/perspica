@@ -647,6 +647,17 @@ struct PanelRootView: View {
                 .monospacedDigit()
                 .contentTransition(.numericText())
                 .animation(.snappy(duration: 0.25), value: elapsed)
+        } else if let progress = coordinator.panel.chunkProgress {
+            // A long text streams chunk by chunk: show how far along it is
+            // instead of an empty status line.
+            Text("\(progress.current) / \(progress.total) 段落目を翻訳中")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .animation(.snappy(duration: 0.25), value: progress)
         } else {
             Color.clear.frame(height: 1)
         }
