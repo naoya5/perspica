@@ -50,6 +50,23 @@ enum ScreenOCR {
         return try recognize(in: image, language: requested, offset: .zero, protectEdges: protectEdges)
     }
 
+    /// Runs Vision OCR over a cropped sub-rectangle of `image` (in top-left
+    /// image pixels) and translates recognized line coordinates back into the
+    /// full image's coordinate space. Used by Live Overlay scroll strip OCR.
+    static func lines(
+        in image: CGImage,
+        region: CGRect,
+        language: String?,
+        protectEdges: Bool = false
+    ) async throws -> [OCRLine] {
+        let imageBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let croppedRect = region.integral.intersection(imageBounds)
+        guard !croppedRect.isNull, croppedRect.width >= 8, croppedRect.height >= 8,
+              let piece = image.cropping(to: croppedRect) else { return [] }
+        let requested = visionLanguage(for: language)
+        return try recognize(in: piece, language: requested, offset: croppedRect.origin, protectEdges: protectEdges)
+    }
+
     /// The tiled passes, merged into one set of lines. Empty when the picture is
     /// small enough to need only the whole-picture pass.
     static func recoveredLines(in image: CGImage, language: String?, protectEdges: Bool = false) async throws -> [OCRLine] {

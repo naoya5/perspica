@@ -650,4 +650,30 @@ struct LiveOverlayDiffTests {
         print(String(format: "[PERF] LiveOverlayDiff.differenceRatio(SIMD16) x%d   %.3f ms (%.3f us/op)", diffIters, diffMs, (diffMs * 1000.0) / Double(diffIters)))
         print(String(format: "[PERF] LiveOverlayDiff.estimateVerticalScroll(SIMD16) x%d   %.3f ms (%.3f us/op)", scrollIters, scrollMs, (scrollMs * 1000.0) / Double(scrollIters)))
     }
+
+    @Test("scrollStripPlan crops only the newly exposed bottom or top band on confident scrolls")
+    func scrollStripPlanComputesExposedBand() throws {
+        let size = CGSize(width: 1440, height: 1000)
+
+        // Scrolling down (dy < 0) exposes the bottom band.
+        let down = LiveOverlayDiff.VerticalScrollEstimate(dyPixels: -200, gridRowShift: -6, confidence: 0.90)
+        let downPlan = try #require(LiveOverlayDiff.scrollStripPlan(imageSize: size, estimate: down, marginPixels: 50))
+        #expect(downPlan.ocrRegion == CGRect(x: 0, y: 750, width: 1440, height: 250))
+        #expect(downPlan.canRetain(shiftedRect: CGRect(x: 40, y: 100, width: 400, height: 80), in: size) == true)
+        #expect(downPlan.canRetain(shiftedRect: CGRect(x: 40, y: 720, width: 400, height: 80), in: size) == false)
+        #expect(downPlan.canRetain(shiftedRect: CGRect(x: 40, y: -10, width: 400, height: 80), in: size) == false)
+
+        // Scrolling up (dy > 0) exposes the top band.
+        let up = LiveOverlayDiff.VerticalScrollEstimate(dyPixels: 180, gridRowShift: 6, confidence: 0.85)
+        let upPlan = try #require(LiveOverlayDiff.scrollStripPlan(imageSize: size, estimate: up, marginPixels: 40))
+        #expect(upPlan.ocrRegion == CGRect(x: 0, y: 0, width: 1440, height: 220))
+        #expect(upPlan.canRetain(shiftedRect: CGRect(x: 40, y: 300, width: 400, height: 80), in: size) == true)
+        #expect(upPlan.canRetain(shiftedRect: CGRect(x: 40, y: 180, width: 400, height: 80), in: size) == false)
+
+        // Low confidence or too-large scroll falls back to full OCR (nil).
+        let lowConf = LiveOverlayDiff.VerticalScrollEstimate(dyPixels: -200, gridRowShift: -6, confidence: 0.50)
+        #expect(LiveOverlayDiff.scrollStripPlan(imageSize: size, estimate: lowConf) == nil)
+        let hugeScroll = LiveOverlayDiff.VerticalScrollEstimate(dyPixels: -800, gridRowShift: -25, confidence: 0.95)
+        #expect(LiveOverlayDiff.scrollStripPlan(imageSize: size, estimate: hugeScroll) == nil)
+    }
 }

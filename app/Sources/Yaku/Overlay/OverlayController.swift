@@ -283,35 +283,41 @@ final class OverlayController {
             }
         }
         let language = AppSettings.shared.overlayLanguage
-        // The whole-picture pass first, so the first blocks go up and start
-        // translating while the tiled pass is still reading.
+        // Run Vision whole-frame OCR and RGBA8 PixelImage decoding concurrently
+        // so the first blocks start translating sooner.
         let visionStarted = CFAbsoluteTimeGetCurrent()
         let protectEdges = model.isLiveFollowEnabled
-        let wholePass = try await ScreenOCR.wholeLines(in: capture.image, language: language, protectEdges: protectEdges)
+        let image = capture.image
+        async let wholePassTask: [OCRLine] = ScreenOCR.wholeLines(
+            in: image, language: language, protectEdges: protectEdges
+        )
+        async let pixelsTask: PixelImage? = Self.background {
+            PixelImage(cgImage: image)
+        }
+        let wholePass = try await wholePassTask
         let neededEarlyRecovery = wholePass.isEmpty
         let wholeLines = neededEarlyRecovery
-            ? try await ScreenOCR.recoveredLines(in: capture.image, language: language, protectEdges: protectEdges)
+            ? try await ScreenOCR.recoveredLines(in: image, language: language, protectEdges: protectEdges)
             : wholePass
         try Task.checkCancellation()
         let visionSeconds = CFAbsoluteTimeGetCurrent() - visionStarted
 
-        let image = capture.image
-        guard let pixels = try await Self.background({
-            PixelImage(cgImage: image)
-        }) else {
+        guard let pixels = try await pixelsTask else {
             throw ScreenCapturer.CaptureError.failed("画像を読み取れませんでした")
         }
-        lastFrameFingerprint = try await Self.background {
-            LiveOverlayDiff.fingerprint(of: pixels)
-        }
-        // One reading per line, shared by the split rule and by the size the
-        // translation is drawn at, so the picture is scanned once per line
-        // rather than once per use.
+        // Only compute the live-diff fingerprint when Live Follow is enabled or
+        // available, and run it concurrently with line ink measurement.
+        let needsFingerprint = model.isLiveFollowEnabled || model.canUseLiveFollow
         let pointsPerPixel = 1 / max(1, capture.scale)
         let inkStarted = CFAbsoluteTimeGetCurrent()
-        var readings = try await Self.background {
+        async let fingerprintTask: LiveOverlayDiff.FrameFingerprint? = needsFingerprint
+            ? Self.background { LiveOverlayDiff.fingerprint(of: pixels) }
+            : nil
+        async let readingsTask: [CGRect: TextInk.Reading] = Self.background {
             Self.measure(wholeLines, pixels: pixels, pointsPerPixel: pointsPerPixel)
         }
+        var readings = try await readingsTask
+        lastFrameFingerprint = try await fingerprintTask
         try Task.checkCancellation()
         let inkSeconds = CFAbsoluteTimeGetCurrent() - inkStarted
         let initialReadings = readings
@@ -1266,15 +1272,59 @@ final class OverlayController {
                 AppLog.write("overlay: live scene cut cleared stale blocks (\(trigger))")
             }
 
+            let imageSize = CGSize(width: image.width, height: image.height)
+            let stripPlan: LiveOverlayDiff.ScrollStripPlan? = {
+                guard !requiresRead, !model.blocks.isEmpty, let scrollEstimate else { return nil }
+                return LiveOverlayDiff.scrollStripPlan(
+                    imageSize: imageSize,
+                    estimate: scrollEstimate,
+                    marginPixels: max(48, 32 * capture.scale)
+                )
+            }()
+
+            // Run OCR (exposed scroll strip when confident, otherwise full frame)
+            // concurrently with RGBA8 PixelImage decoding.
+            let language = AppSettings.shared.overlayLanguage
+            async let pixelsTask: PixelImage? = Self.background { PixelImage(cgImage: image) }
+
+            var usedPartialStrip = false
+            var retainedOCRBlocks: [OCRBlock] = []
             let lines: [OCRLine]
             do {
                 let state = Self.signposter.beginInterval("LiveOCR")
                 defer { Self.signposter.endInterval("LiveOCR", state) }
-                let language = AppSettings.shared.overlayLanguage
-                let wholePass = try await ScreenOCR.wholeLines(in: image, language: language, protectEdges: true)
-                lines = wholePass.isEmpty
-                    ? try await ScreenOCR.recoveredLines(in: image, language: language, protectEdges: true)
-                    : wholePass
+                if let plan = stripPlan {
+                    let stripLines = try await ScreenOCR.lines(
+                        in: image,
+                        region: plan.ocrRegion,
+                        language: language,
+                        protectEdges: true
+                    )
+                    // Carry over previously recognized blocks whose shifted
+                    // rects stay wholly inside the viewport and clear of the
+                    // newly OCR'd strip.
+                    let shiftedRetained: [OCRBlock] = model.blocks.compactMap { block -> OCRBlock? in
+                        let shifted = block.pixelRect.offsetBy(dx: 0, dy: plan.dyPixels)
+                        guard plan.canRetain(shiftedRect: shifted, in: imageSize) else { return nil }
+                        let line = OCRLine(text: block.source, rect: shifted, confidence: 1)
+                        return OCRBlock(lines: [line], rect: shifted)
+                    }
+                    if !shiftedRetained.isEmpty || !stripLines.isEmpty {
+                        usedPartialStrip = true
+                        retainedOCRBlocks = shiftedRetained
+                        lines = stripLines
+                    } else {
+                        let wholePass = try await ScreenOCR.wholeLines(in: image, language: language, protectEdges: true)
+                        lines = wholePass.isEmpty
+                            ? try await ScreenOCR.recoveredLines(in: image, language: language, protectEdges: true)
+                            : wholePass
+                    }
+                } else {
+                    let wholePass = try await ScreenOCR.wholeLines(in: image, language: language, protectEdges: true)
+                    lines = wholePass.isEmpty
+                        ? try await ScreenOCR.recoveredLines(in: image, language: language, protectEdges: true)
+                        : wholePass
+                }
             }
             guard !Task.isCancelled,
                   generation == captureGeneration,
@@ -1282,7 +1332,7 @@ final class OverlayController {
                   model.isLiveFollowEnabled,
                   !model.isLivePaused else { return }
 
-            if lines.isEmpty {
+            if lines.isEmpty && retainedOCRBlocks.isEmpty {
                 model.isLiveRefreshWaitingToRetry = false
                 model.isLiveFrameUnverified = false
                 scrollGate.reset()
@@ -1296,20 +1346,28 @@ final class OverlayController {
                 return
             }
 
-            // Decode RGBA8 PixelImage only after the frame changed and OCR found lines.
-            guard let pixels = try await Self.background({ PixelImage(cgImage: image) }) else {
+            guard let pixels = try await pixelsTask else {
                 throw ScreenCapturer.CaptureError.failed("画像を読み取れませんでした")
             }
             let pointsPerPixel = 1 / max(1, capture.scale)
-            let readings = try await Self.background {
-                Self.measure(lines, pixels: pixels, pointsPerPixel: pointsPerPixel)
-            }
+            let readings: [CGRect: TextInk.Reading] = lines.isEmpty
+                ? [:]
+                : try await Self.background {
+                    Self.measure(lines, pixels: pixels, pointsPerPixel: pointsPerPixel)
+                }
             guard !Task.isCancelled,
                   generation == captureGeneration,
                   isActive,
                   model.isLiveFollowEnabled else { return }
 
-            let nextOCRBlocks = OCRBlockBuilder.blocks(from: lines, sizeOf: { readings[$0.rect]?.size })
+            let stripBlocks = OCRBlockBuilder.blocks(from: lines, sizeOf: { readings[$0.rect]?.size })
+            let nextOCRBlocks = usedPartialStrip ? (retainedOCRBlocks + stripBlocks) : stripBlocks
+            if usedPartialStrip {
+                AppLog.write(String(
+                    format: "overlay: live partial strip OCR dy=%.0f retained=%d new=%d",
+                    stripPlan?.dyPixels ?? 0, retainedOCRBlocks.count, stripBlocks.count
+                ))
+            }
             if nextOCRBlocks.isEmpty {
                 model.isLiveRefreshWaitingToRetry = false
                 model.isLiveFrameUnverified = false
@@ -1331,7 +1389,6 @@ final class OverlayController {
             let windowOffset = window.map {
                 CGPoint(x: $0.frame.minX - capture.screen.frame.minX, y: $0.frame.minY - capture.screen.frame.minY)
             } ?? .zero
-            let imageSize = CGSize(width: image.width, height: image.height)
             captureRight = ScreenGeometry.windowRect(
                 forPixelRect: CGRect(origin: .zero, size: imageSize),
                 imageSize: imageSize,
