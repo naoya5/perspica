@@ -6,6 +6,9 @@ public enum EngineError: Error, Equatable {
     /// The response ended before `data: [DONE]`: the connection dropped or
     /// the server stopped, so the text so far is not the whole answer.
     case incomplete
+    /// The server reported `finish_reason == "length"`: generation hit
+    /// `max_tokens` before finishing, so the output must not be cached as complete.
+    case truncated
 }
 
 /// Talks to one llama-server instance over localhost. The API key is generated
@@ -251,13 +254,18 @@ private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchec
         if sawDone {
             finished = true
         }
+        let wasTruncated = sawDone && parser.finishReason == "length"
         lock.unlock()
 
         for text in chunks {
             continuation.yield(text)
         }
         if sawDone {
-            continuation.finish()
+            if wasTruncated {
+                continuation.finish(throwing: EngineError.truncated)
+            } else {
+                continuation.finish()
+            }
         }
     }
 
@@ -282,6 +290,7 @@ private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchec
         let sawDone = parser.finishTextChunks { text in
             chunks.append(text)
         }
+        let wasTruncated = sawDone && parser.finishReason == "length"
         finished = true
         let wasCancelled = cancelled
         lock.unlock()
@@ -289,7 +298,11 @@ private final class SSEStreamDelegate: NSObject, URLSessionDataDelegate, @unchec
         for text in chunks {
             continuation.yield(text)
         }
-        if sawDone || wasCancelled {
+        if wasCancelled {
+            continuation.finish()
+        } else if wasTruncated {
+            continuation.finish(throwing: EngineError.truncated)
+        } else if sawDone {
             continuation.finish()
         } else {
             continuation.finish(throwing: EngineError.incomplete)

@@ -276,6 +276,10 @@ public enum EngineRequestRunner {
                 return
             } catch let error as CancellationError {
                 throw error
+            } catch let error as EngineError where error == .truncated {
+                // `finish_reason == "length"` is a normal generation limit, not
+                // an engine crash; pass it straight to the caller for splitting.
+                throw error
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 if produced { throw EngineStreamError.engineStopped }

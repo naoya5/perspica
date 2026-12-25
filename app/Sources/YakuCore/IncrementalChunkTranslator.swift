@@ -87,18 +87,20 @@ public enum IncrementalChunkTranslator {
                 continue
             }
 
-            let request = PFML3.request(
-                source: chunk.text,
+            let cleaned = try await inferWithTruncationRecovery(
+                index: index,
+                chunk: chunk,
                 sourceLanguage: sourceLanguage,
                 targetLanguage: targetLanguage,
                 form: form,
                 context: context,
                 history: history,
-                glossary: chunkGlossary
+                glossary: chunkGlossary,
+                finishedPrefix: finishedPrefix,
+                remainingSplitDepth: 2,
+                inferChunk: inferChunk
             )
-            let raw = try await inferChunk(index, chunk, request, finishedPrefix)
             try Task.checkCancellation()
-            let cleaned = TranslationCleanup.clean(raw)
             finishedPrefix += cleaned
             pairs.append(HistoryPair(source: chunk.text, target: cleaned))
             inferredChunks += 1
@@ -115,5 +117,75 @@ public enum IncrementalChunkTranslator {
             inferredChunks: inferredChunks,
             newCacheEntries: newEntries
         )
+    }
+
+    /// Runs `inferChunk` and, when the server reports `EngineError.truncated`
+    /// (`finish_reason == "length"`), splits the chunk in half (up to
+    /// `remainingSplitDepth` levels) so truncated output is never accepted or
+    /// cached as a complete translation.
+    private static func inferWithTruncationRecovery(
+        isolation: isolated (any Actor)? = #isolation,
+        index: Int,
+        chunk: TextChunk,
+        sourceLanguage: String?,
+        targetLanguage: String,
+        form: TranslationForm?,
+        context: String?,
+        history: [HistoryPair],
+        glossary: [GlossaryPair],
+        finishedPrefix: String,
+        remainingSplitDepth: Int,
+        inferChunk: (Int, TextChunk, CompletionRequest, String) async throws -> String
+    ) async throws -> String {
+        let request = PFML3.request(
+            source: chunk.text,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage,
+            form: form,
+            context: context,
+            history: history,
+            glossary: glossary
+        )
+        do {
+            let raw = try await inferChunk(index, chunk, request, finishedPrefix)
+            return TranslationCleanup.clean(raw)
+        } catch let error as EngineError where error == .truncated {
+            guard remainingSplitDepth > 0, let (leftText, rightText) = TextChunker.splitInHalf(chunk.text) else {
+                throw error
+            }
+            let leftChunk = TextChunk(text: leftText, startsParagraph: chunk.startsParagraph, index: chunk.index, total: chunk.total)
+            let leftGlossary = GlossaryFilter.relevant(glossary, in: leftText)
+            let leftOut = try await inferWithTruncationRecovery(
+                index: index,
+                chunk: leftChunk,
+                sourceLanguage: sourceLanguage,
+                targetLanguage: targetLanguage,
+                form: form,
+                context: context,
+                history: history,
+                glossary: leftGlossary,
+                finishedPrefix: finishedPrefix,
+                remainingSplitDepth: remainingSplitDepth - 1,
+                inferChunk: inferChunk
+            )
+
+            let rightChunk = TextChunk(text: rightText, startsParagraph: false, index: chunk.index, total: chunk.total)
+            let rightGlossary = GlossaryFilter.relevant(glossary, in: rightText)
+            let rightHistory = Array((history + [HistoryPair(source: leftText, target: leftOut)]).suffix(PFML3.historyLimit))
+            let rightOut = try await inferWithTruncationRecovery(
+                index: index,
+                chunk: rightChunk,
+                sourceLanguage: sourceLanguage,
+                targetLanguage: targetLanguage,
+                form: form,
+                context: context,
+                history: rightHistory,
+                glossary: rightGlossary,
+                finishedPrefix: finishedPrefix + leftOut,
+                remainingSplitDepth: remainingSplitDepth - 1,
+                inferChunk: inferChunk
+            )
+            return leftOut + rightOut
+        }
     }
 }
