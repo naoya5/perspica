@@ -75,12 +75,31 @@ struct NotchRootView: View {
             EmptyView()
         case .drop:
             dropContent
+                .transition(.opacity)
         case .activity:
-            if model.expanded { activityExpanded } else { activityCompact }
+            if model.expanded {
+                activityExpanded
+                    .transition(.opacity)
+            } else {
+                activityCompact
+                    .transition(.opacity)
+            }
         case .done:
-            if model.expanded { doneExpanded } else { statusCompact(done: true) }
+            if model.expanded {
+                doneExpanded
+                    .transition(.opacity)
+            } else {
+                statusCompact(done: true)
+                    .transition(.opacity)
+            }
         case .error:
-            if model.expanded { errorExpanded } else { statusCompact(done: false) }
+            if model.expanded {
+                errorExpanded
+                    .transition(.opacity)
+            } else {
+                statusCompact(done: false)
+                    .transition(.opacity)
+            }
         }
     }
 
@@ -134,6 +153,7 @@ struct NotchRootView: View {
                     )
                     .rotationEffect(.degrees(-90))
                     .frame(width: 24, height: 24)
+                    .animation(AppearanceOverrides.reduceMotion ? nil : .easeOut(duration: 0.25), value: model.progress)
             }
             .frame(width: 28, height: 28)
 
@@ -166,6 +186,7 @@ struct NotchRootView: View {
                     Capsule()
                         .fill(LinearGradient(colors: Palette.glow, startPoint: .leading, endPoint: .trailing))
                         .frame(width: max(0, geometry.size.width * model.progress))
+                        .animation(AppearanceOverrides.reduceMotion ? nil : .easeOut(duration: 0.25), value: model.progress)
                 }
             }
             .frame(height: 4)

@@ -19,19 +19,29 @@ struct OverlayPickerView: View {
     var onToggleLiveFollow: () -> Void = {}
 
     @Namespace private var modeNamespace
+    @State private var entered = false
+
+    private var reduceMotion: Bool { AppearanceOverrides.reduceMotion }
 
     var body: some View {
         ZStack(alignment: .top) {
             // SPEC 4.6 の 1: 薄い暗幕（黒 15%）.
-            Color.black.opacity(0.15)
+            Color.black.opacity(entered ? 0.15 : 0)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
+                .animation(.easeOut(duration: 0.16), value: entered)
 
             outline
             capsule
+                .opacity(entered ? 1 : 0)
+                .offset(y: entered || reduceMotion ? 0 : -6)
+                .animation(reduceMotion ? .easeOut(duration: 0.16) : .snappy(duration: 0.22), value: entered)
         }
         .frame(width: model.screenSize.width, height: model.screenSize.height, alignment: .top)
         .ignoresSafeArea()
+        .onAppear {
+            entered = true
+        }
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .global)
         } action: { frame in
@@ -63,6 +73,10 @@ struct OverlayPickerView: View {
                 )
                 .frame(width: rect.width, height: rect.height)
                 .position(x: rect.midX, y: swiftY + rect.height / 2)
+                .animation(
+                    reduceMotion || model.isDragging ? nil : .snappy(duration: 0.18),
+                    value: rect
+                )
                 .allowsHitTesting(false)
         }
     }
@@ -150,8 +164,7 @@ final class OverlayPickerController {
     private var screen: NSScreen?
     private var monitors: [Any] = []
     private var dragOrigin: CGPoint?
-    private var lastWindowLookupTime: CFAbsoluteTime = 0
-    private var lastWindowLookupPoint: CGPoint = .zero
+    private var windowSnapshot: [CGRect] = []
 
     var isVisible: Bool { model.screenSize != .zero && window?.isVisible == true }
 
@@ -161,6 +174,7 @@ final class OverlayPickerController {
         hide()
         guard let screen = screen ?? OverlayPickerPlacement.screenForMouse() else { return }
         self.screen = screen
+        windowSnapshot = OverlayWindowFinder.snapshot()
         model.mode = .window
         model.liveFollow = AppSettings.shared.overlayLiveFollowDefault
         model.dragRect = nil
@@ -223,6 +237,7 @@ final class OverlayPickerController {
         window?.orderOut(nil)
         window = nil
         dragOrigin = nil
+        windowSnapshot = []
         model.dragRect = nil
         model.screenSize = .zero
     }
@@ -269,16 +284,10 @@ final class OverlayPickerController {
             return
         }
         if model.mode == .window {
-            let now = CFAbsoluteTimeGetCurrent()
-            let dx = abs(globalMouse.x - lastWindowLookupPoint.x)
-            let dy = abs(globalMouse.y - lastWindowLookupPoint.y)
-            guard now - lastWindowLookupTime >= 0.03 || (dx < 2 && dy < 2 && lastWindowLookupTime == 0) else {
-                return
+            let hit = findWindow(under: globalMouse)
+            if hit != model.windowRect {
+                model.windowRect = hit
             }
-            guard dx >= 2 || dy >= 2 || lastWindowLookupTime == 0 else { return }
-            lastWindowLookupTime = now
-            lastWindowLookupPoint = globalMouse
-            model.windowRect = findWindow(under: globalMouse)
         }
     }
 
@@ -368,7 +377,7 @@ final class OverlayPickerController {
     private func findWindow(under appKitGlobal: CGPoint) -> CGRect? {
         guard let screen else { return nil }
         let cgPoint = CGPoint(x: appKitGlobal.x, y: ScreenGeometry.primaryHeight - appKitGlobal.y)
-        guard let cgRect = OverlayWindowFinder.window(under: cgPoint) else { return nil }
+        guard let cgRect = OverlayWindowFinder.window(under: cgPoint, in: windowSnapshot) else { return nil }
         let appKit = ScreenGeometry.appKitRect(fromCG: cgRect).intersection(screen.frame)
         guard !appKit.isNull, appKit.width >= 2, appKit.height >= 2 else { return nil }
         return CGRect(
