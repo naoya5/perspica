@@ -87,6 +87,41 @@ struct SlotTests {
         #expect(await slots.inFlight == 0)
         #expect(await slots.waiting == 0)
     }
+
+    @Test("interactive reserve keeps one slot free for dialogue during saturated background work")
+    func interactiveReserveProtectsDialogue() async throws {
+        let slots = EngineSlots(capacity: 4, interactiveReserve: 1)
+        var pdfTickets: [EngineSlots.Ticket] = []
+        for _ in 0..<3 {
+            pdfTickets.append(try await slots.acquire(.pdf))
+        }
+        #expect(await slots.inFlight == 3)
+
+        // A fourth background request waits because one slot is reserved for interactive.
+        let fourthPDF = Task { try await slots.acquire(.pdf) }
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(await slots.inFlight == 3)
+        #expect(await slots.waitingCount(.pdf) == 1)
+
+        // Interactive dialogue immediately takes the reserved 4th slot without waiting.
+        let interactive = try await slots.acquire(.interactive)
+        #expect(interactive.priority == .interactive)
+        #expect(await slots.inFlight == 4)
+
+        // Releasing interactive still keeps the 4th PDF waiting until a background slot frees up.
+        await slots.release(interactive)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        #expect(await slots.inFlight == 3)
+        #expect(await slots.waitingCount(.pdf) == 1)
+
+        // Releasing a PDF ticket immediately unblocks the waiting 4th PDF.
+        await slots.release(pdfTickets.removeFirst())
+        let unblocked = try await fourthPDF.value
+        #expect(unblocked.priority == .pdf)
+        for ticket in pdfTickets + [unblocked] { await slots.release(ticket) }
+        #expect(await slots.inFlight == 0)
+        #expect(await slots.waiting == 0)
+    }
 }
 
 private enum Boom: Error { case died, http }

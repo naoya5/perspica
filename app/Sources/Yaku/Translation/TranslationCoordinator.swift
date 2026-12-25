@@ -87,6 +87,13 @@ final class TranslationCoordinator {
     @MainActor
     @Observable
     final class SurfaceState {
+        /// Action queued while a translation is still streaming so ⌘C / ⌘↩
+        /// never copies or replaces with stale or partial text.
+        enum PendingAction: Equatable {
+            case copy
+            case replace
+        }
+
         var phase: Phase = .empty
         var sourceText = ""
         var translation = ""
@@ -104,6 +111,7 @@ final class TranslationCoordinator {
         /// button or by the shortcut, so the view shows its brief copied mark
         /// either way (`copiedMark`).
         var copyCount = 0
+        var pendingAction: PendingAction?
         var context: String?
         var frontApp: String?
         var manualPair: ManualPair?
@@ -161,6 +169,9 @@ final class TranslationCoordinator {
     /// Called when a dialogue request (panel, HUD, manager) starts. SPEC 7.3's
     /// priority is 対話 > 画面 > PDF, so the screen overlay gives way here.
     var onDialogueRequestStarted: (() -> Void)?
+    /// Called when a queued ⌘↩ replacement on the HUD can safely run because
+    /// the translation just settled into `.done`.
+    var onPendingHUDReplace: (() -> Void)?
 
     /// How often streamed text is published to the active surface.
     ///
@@ -185,6 +196,7 @@ final class TranslationCoordinator {
     // MARK: panel input
 
     func panelTextChanged() {
+        panel.pendingAction = nil
         let trimmed = panel.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed != panel.contextSourceText {
             panel.context = nil
@@ -199,6 +211,11 @@ final class TranslationCoordinator {
             panel.elapsed = nil
             panel.chunkProgress = nil
             panel.usedCache = false
+            return
+        }
+        if autoTranslate, applyImmediateCacheHitIfAvailable(on: .panel, text: trimmed) {
+            autoTask?.cancel()
+            autoTask = nil
             return
         }
         // Start loading the model behind the typing itself: a panel left idle
@@ -235,11 +252,29 @@ final class TranslationCoordinator {
     /// Puts a surface's translation on the clipboard: its copy button, ⌘⇧C in
     /// the panel and ⌘C in the HUD. The button and the key share this, so both
     /// bump `copyCount` and show the same mark.
+    ///
+    /// While a translation is still streaming, queues the copy until `.done` so
+    /// the user never gets stale or partial text on the clipboard.
     func copyTranslation(on surface: Surface) {
-        let text = state(for: surface).translation
-        guard Clipboard.copy(text) else { return }
-        mutate(surface) { $0.copyCount += 1 }
+        let surfaceState = state(for: surface)
+        if surfaceState.phase == .preparing || surfaceState.phase == .translating {
+            mutate(surface) { $0.pendingAction = .copy }
+            AppLog.write("\(surface.rawValue) copy queued until translation finishes")
+            return
+        }
+        let text = surfaceState.translation
+        guard !text.isEmpty, Clipboard.copy(text) else { return }
+        mutate(surface) {
+            $0.pendingAction = nil
+            $0.copyCount += 1
+        }
         AppLog.write("\(surface.rawValue) copy \(text.count) chars")
+    }
+
+    /// Queues HUD selection replacement until the in-flight translation finishes.
+    func scheduleHUDReplaceWhenDone() {
+        hud.pendingAction = .replace
+        AppLog.write("hud replace queued until translation finishes")
     }
 
     /// Used by the HUD's 「パネルで開く」 (⌘O).
@@ -291,6 +326,7 @@ final class TranslationCoordinator {
         hud.chunkProgress = nil
         hud.sourceText = ""
         hud.usedCache = false
+        hud.pendingAction = nil
         hud.context = nil
         hud.frontApp = nil
     }
@@ -317,6 +353,7 @@ final class TranslationCoordinator {
     }
 
     func managerTextChanged() {
+        manager.pendingAction = nil
         let trimmed = manager.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed != manager.contextSourceText {
             manager.context = nil
@@ -337,6 +374,10 @@ final class TranslationCoordinator {
         // warm the engine up while the text is still being typed.
         engine.warmUp()
         managerAutoTask?.cancel()
+        if autoTranslate, applyImmediateCacheHitIfAvailable(on: .manager, text: trimmed) {
+            managerAutoTask = nil
+            return
+        }
         guard autoTranslate else { return }
         let text = manager.sourceText
         managerAutoTask = Task { [weak self] in
@@ -529,10 +570,6 @@ final class TranslationCoordinator {
             return
         }
 
-        // SPEC 7.3: the dialogue comes before the screen overlay, so any
-        // overlay request in flight is given up.
-        onDialogueRequestStarted?()
-
         cancelCurrent(reason: "new request on \(surface.rawValue)", keeping: surface)
 
         let id = UUID()
@@ -548,6 +585,7 @@ final class TranslationCoordinator {
             state.elapsed = nil
             state.chunkProgress = nil
             state.usedCache = false
+            state.pendingAction = nil
             state.phase = engine.isRunning ? .translating : .preparing
             state.scrollReset += 1
         }
@@ -658,8 +696,13 @@ final class TranslationCoordinator {
             record(surface: surface, source: text, translation: hit, sourceLanguage: sourceLanguage,
                    target: target, form: formValue, frontApp: frontApp, seconds: elapsed)
             AppLog.write(String(format: "translate done id=%@ cache=hit in %.3fs", shortID(id), elapsed))
+            fulfillPendingAction(on: surface)
             return
         }
+
+        // SPEC 7.3: only yield the screen overlay when dialogue actually needs
+        // inference (an exact cache hit finishes without touching the engine).
+        onDialogueRequestStarted?()
 
         while true {
             guard currentID == id else { return }
@@ -674,6 +717,7 @@ final class TranslationCoordinator {
                 let failure: TranslationFailure = TranslationFailure(startFailure: engine.lastStartFailure)
                 mutate(surface) {
                     $0.phase = .failed(failure)
+                    $0.pendingAction = nil
                     $0.chunkProgress = nil
                 }
                 AppLog.write("translate failed id=\(shortID(id)) engine start (\(String(describing: engine.lastStartFailure)))")
@@ -712,6 +756,9 @@ final class TranslationCoordinator {
                 record(surface: surface, source: text, translation: final, sourceLanguage: sourceLanguage,
                        target: target, form: formValue, frontApp: frontApp, seconds: elapsed)
                 AppLog.write(String(format: "translate done id=%@ in %.3fs pairs=%d", shortID(id), elapsed, pairs.count))
+                if !demoRepeat {
+                    fulfillPendingAction(on: surface)
+                }
                 if demoRepeat, surface == .panel, currentID == id {
                     // Repeat the first chunk, so the visible text stays short
                     // and the light keeps turning.
@@ -746,6 +793,7 @@ final class TranslationCoordinator {
                 }
                 mutate(surface) {
                     $0.phase = .failed(failure)
+                    $0.pendingAction = nil
                     $0.chunkProgress = nil
                 }
                 AppLog.write("translate failed id=\(shortID(id)) \(error)")
@@ -850,6 +898,74 @@ final class TranslationCoordinator {
     }
 
     // MARK: helpers
+
+    /// Shows an exact cached translation immediately on text change without
+    /// waiting for the 600ms auto-translate debounce or waking the engine.
+    private func applyImmediateCacheHitIfAvailable(on surface: Surface, text: String) -> Bool {
+        guard !demoRepeat else { return false }
+        let started = CFAbsoluteTimeGetCurrent()
+        let currentState = state(for: surface)
+        let sourceLanguage = LanguageDetector.resolve(
+            text: text,
+            previous: currentState.sourceLanguage ?? lastSourceLanguage
+        )
+        let target: String
+        if surface == .manager {
+            let preferred = AppSettings.shared.defaultTargetLanguage
+            let pair = manager.manualPair
+            target = pair.flatMap { $0.source == nil || $0.source == sourceLanguage ? $0.target : nil }
+                ?? (preferred != sourceLanguage ? preferred : LanguageDetector.defaultTarget(forSource: sourceLanguage))
+        } else {
+            target = resolvedTarget(forSource: sourceLanguage)
+        }
+        let glossary = store.enabledGlossaryIndex().relevant(in: text)
+        let formValue: TranslationForm? = target == "ja" ? (surface == .manager ? managerForm : form) : nil
+        let model = ModelStore.cacheKey()
+        let cacheKey = CacheKey.key(
+            source: text,
+            context: currentState.context,
+            glossary: glossary,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: target,
+            form: formValue,
+            model: model
+        )
+        guard let hit = store.cached(key: cacheKey) else { return false }
+
+        if let sourceLanguage { lastSourceLanguage = sourceLanguage }
+        if currentSurface == surface {
+            cancelCurrent(reason: "immediate cache hit on \(surface.rawValue)", keeping: surface)
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+        mutate(surface) { state in
+            state.sourceLanguage = sourceLanguage
+            state.targetLanguage = target
+            state.form = formValue
+            state.contextSourceText = text
+            state.translation = hit
+            state.elapsed = elapsed
+            state.phase = .done
+            state.usedCache = true
+            state.scrollReset += 1
+        }
+        AppLog.write(String(format: "translate immediate cache=hit surface=%@ in %.3fs", surface.rawValue, elapsed))
+        fulfillPendingAction(on: surface)
+        return true
+    }
+
+    private func fulfillPendingAction(on surface: Surface) {
+        let action = state(for: surface).pendingAction
+        guard let action else { return }
+        mutate(surface) { $0.pendingAction = nil }
+        switch action {
+        case .copy:
+            copyTranslation(on: surface)
+        case .replace:
+            if surface == .hud {
+                onPendingHUDReplace?()
+            }
+        }
+    }
 
     private func state(for surface: Surface) -> SurfaceState {
         switch surface {

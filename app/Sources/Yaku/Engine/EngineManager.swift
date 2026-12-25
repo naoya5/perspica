@@ -70,8 +70,10 @@ final class EngineManager {
     /// The current start saw `/health` answer 503 (model loading).
     private var startupSawLoading = false
 
-    /// The four request slots every caller shares (SPEC 7.3).
-    nonisolated let slots = EngineSlots(capacity: 4)
+    /// The four request slots every caller shares (SPEC 7.3), keeping one slot
+    /// reserved so interactive dialogue (HUD/panel/manager) does not wait
+    /// behind saturated background PDF/screen work.
+    nonisolated let slots = EngineSlots(capacity: 4, interactiveReserve: 1)
     /// Bumped every time the engine becomes ready, so a failed request can
     /// tell whether the engine it used is still the one serving.
     private(set) var generation: UInt64 = 0
