@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// The SwiftUI app. The menu bar item, the panel and the HUD stay AppKit
-/// (`AppDelegate`), and the manager, the settings and the first-run guide are
-/// scenes here so the sidebar and toolbar are macOS 26's own (SPEC 4.4).
+/// (`AppDelegate`), and so does the first-run guide (`OnboardingController`).
+/// The manager and the settings are scenes here so the sidebar and toolbar are
+/// macOS 26's own (SPEC 4.4).
 @main
 struct YakuApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
@@ -44,17 +45,6 @@ struct YakuApp: App {
                 .keyboardShortcut("n")
             }
         }
-
-        Window("Perspica へようこそ", id: WindowID.onboarding) {
-            OnboardingView(
-                model: delegate.managerModel,
-                coordinator: delegate.coordinator,
-                initialPage: delegate.demo.page.flatMap(Int.init) ?? 1
-            )
-        }
-        .defaultSize(width: 900, height: 600)
-        .windowResizability(.contentSize)
-        .defaultLaunchBehavior(.suppressed)
 
         Settings {
             SettingsRootView(
