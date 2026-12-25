@@ -186,4 +186,37 @@ struct EngineClientTests {
         }
         #expect(try await task.value == "a")
     }
+
+    @Test("finish_reason length throws EngineError.truncated while stop finishes normally")
+    func finishReasonLengthThrowsTruncated() async throws {
+        let truncatedBody = Data(
+            """
+            data: {"choices":[{"text":"途中の訳","finish_reason":null}]}
+
+            data: {"choices":[{"text":"文","finish_reason":"length"}]}
+
+            data: [DONE]
+
+            """.utf8
+        )
+        StubURLProtocol.reset(chunks: [truncatedBody])
+        await #expect(throws: EngineError.truncated) {
+            for try await _ in makeClient().stream(CompletionRequest(prompt: "P", maxTokens: 256)) {}
+        }
+
+        let normalBody = Data(
+            """
+            data: {"choices":[{"text":"完全な訳文","finish_reason":"stop"}]}
+
+            data: [DONE]
+
+            """.utf8
+        )
+        StubURLProtocol.reset(chunks: [normalBody])
+        var collected = ""
+        for try await piece in makeClient().stream(CompletionRequest(prompt: "P", maxTokens: 256)) {
+            collected += piece
+        }
+        #expect(collected == "完全な訳文")
+    }
 }

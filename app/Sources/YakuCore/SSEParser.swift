@@ -15,6 +15,9 @@ public struct SSEParser: Sendable {
     }
 
     private var buffer: [UInt8] = []
+    /// The last non-null `choices[0].finish_reason` observed in streamed
+    /// completion chunks (for example `"stop"` or `"length"`).
+    public private(set) var finishReason: String?
 
     public init() {}
 
@@ -55,9 +58,11 @@ public struct SSEParser: Sendable {
     /// Returns `true` if the final line was `data: [DONE]`.
     public mutating func finishTextChunks(onText: (String) -> Void) -> Bool {
         guard !buffer.isEmpty else { return false }
+        var reason: String?
         let isDone = buffer.withUnsafeBufferPointer { ptr in
-            Self.processTextLine(ptr, start: 0, end: ptr.count, onText: onText)
+            Self.processTextLine(ptr, start: 0, end: ptr.count, finishReason: &reason, onText: onText)
         }
+        if let reason { finishReason = reason }
         buffer.removeAll(keepingCapacity: true)
         return isDone
     }
@@ -139,7 +144,10 @@ public struct SSEParser: Sendable {
             let count = incoming.count
             while start < count {
                 if let nl = Self.findNewline(in: incoming, from: start, end: count) {
-                    if Self.processTextLine(incoming, start: start, end: nl, onText: onText) {
+                    var reason: String?
+                    let done = Self.processTextLine(incoming, start: start, end: nl, finishReason: &reason, onText: onText)
+                    if let reason { finishReason = reason }
+                    if done {
                         return true
                     }
                     start = nl + 1
@@ -155,10 +163,11 @@ public struct SSEParser: Sendable {
         var readOffset = 0
         let count = buffer.count
         var sawDone = false
+        var observedReason: String?
         buffer.withUnsafeBufferPointer { ptr in
             while readOffset < count {
                 guard let nl = Self.findNewline(in: ptr, from: readOffset, end: count) else { break }
-                if Self.processTextLine(ptr, start: readOffset, end: nl, onText: onText) {
+                if Self.processTextLine(ptr, start: readOffset, end: nl, finishReason: &observedReason, onText: onText) {
                     sawDone = true
                     readOffset = nl + 1
                     break
@@ -166,6 +175,7 @@ public struct SSEParser: Sendable {
                 readOffset = nl + 1
             }
         }
+        if let observedReason { finishReason = observedReason }
         if sawDone || readOffset == count {
             buffer.removeAll(keepingCapacity: true)
         } else if readOffset > 0 {
@@ -257,6 +267,7 @@ public struct SSEParser: Sendable {
         _ ptr: UnsafeBufferPointer<UInt8>,
         start: Int,
         end: Int,
+        finishReason: inout String?,
         onText: (String) -> Void
     ) -> Bool {
         switch parsePayloadRange(ptr, start: start, end: end) {
@@ -265,42 +276,54 @@ public struct SSEParser: Sendable {
         case .done:
             return true
         case .slice(let lo, let hi, _):
-            if let text = extractChoiceText(ptr, start: lo, end: hi), !text.isEmpty {
+            let extracted = extractChoiceFields(ptr, start: lo, end: hi)
+            if let reason = extracted.finishReason, !reason.isEmpty {
+                finishReason = reason
+            }
+            if let text = extracted.text, !text.isEmpty {
                 onText(text)
             }
             return false
         }
     }
 
-    /// Fast UTF-8 byte scanner for `choices[0].text` in OpenAI/llama-server
-    /// completion JSON chunks, falling back to `JSONSerialization` for `\uXXXX`
-    /// escapes or non-standard layouts.
-    private static func extractChoiceText(
+    /// Fast UTF-8 byte scanner for `choices[0].text` and `choices[0].finish_reason`
+    /// in OpenAI/llama-server completion JSON chunks, falling back to
+    /// `JSONSerialization` for `\uXXXX` escapes or non-standard layouts.
+    private static func extractChoiceFields(
         _ ptr: UnsafeBufferPointer<UInt8>,
         start: Int,
         end: Int
-    ) -> String? {
-        if let fast = fastExtractChoiceText(ptr, start: start, end: end) {
+    ) -> (text: String?, finishReason: String?) {
+        if let fast = fastExtractChoiceFields(ptr, start: start, end: end) {
             return fast
         }
-        guard let base = ptr.baseAddress, end > start else { return nil }
+        guard let base = ptr.baseAddress, end > start else { return (nil, nil) }
         let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: start)),
                         count: end - start,
                         deallocator: .none)
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = object["choices"] as? [[String: Any]],
-              let text = choices.first?["text"] as? String
-        else { return nil }
-        return text
+              let first = choices.first
+        else { return (nil, nil) }
+        return (first["text"] as? String, first["finish_reason"] as? String)
     }
 
-    /// Returns `nil` either when the key is absent or when the JSON requires
-    /// full `JSONSerialization` decoding (e.g., `\uXXXX` escapes).
-    private static func fastExtractChoiceText(
+    private static func extractChoiceText(
         _ ptr: UnsafeBufferPointer<UInt8>,
         start: Int,
         end: Int
     ) -> String? {
+        extractChoiceFields(ptr, start: start, end: end).text
+    }
+
+    /// Returns `nil` when the JSON requires full `JSONSerialization` decoding
+    /// (e.g., `\uXXXX` escapes or malformed structure).
+    private static func fastExtractChoiceFields(
+        _ ptr: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int
+    ) -> (text: String?, finishReason: String?)? {
         var i = start
         @inline(__always) func skipWS() {
             while i < end {
@@ -347,11 +370,14 @@ public struct SSEParser: Sendable {
         guard i < end, ptr[i] == 0x7B else { return nil } // '{' (first choice object)
         i += 1
 
-        // Find "text" key inside choices[0]
+        var foundText: String?
+        var foundFinishReason: String?
+
+        // Scan keys inside choices[0] for "text" and "finish_reason"
         while i < end {
             skipWS()
             guard i < end else { return nil }
-            if ptr[i] == 0x7D { return nil } // '}'
+            if ptr[i] == 0x7D { return (foundText, foundFinishReason) } // '}'
             guard ptr[i] == 0x22 else { return nil } // '"'
             let keyStart = i + 1
             guard let keyEnd = scanSimpleStringEnd(ptr, from: keyStart, end: end) else { return nil }
@@ -361,14 +387,37 @@ public struct SSEParser: Sendable {
             i += 1
             skipWS()
 
-            // Compare key against "text" (4 bytes: 0x74 0x65 0x78 0x74)
-            if keyEnd - keyStart == 4,
+            let keyLen = keyEnd - keyStart
+            if keyLen == 4,
                ptr[keyStart] == 0x74, ptr[keyStart + 1] == 0x65,
                ptr[keyStart + 2] == 0x78, ptr[keyStart + 3] == 0x74 {
-                guard i < end, ptr[i] == 0x22 else { return nil }
-                return decodeJSONString(ptr, openQuote: i, end: end)
+                // "text"
+                guard i < end else { return nil }
+                if ptr[i] == 0x22 {
+                    guard let decoded = decodeJSONString(ptr, openQuote: i, end: end) else { return nil }
+                    foundText = decoded
+                    guard skipJSONValue(ptr, index: &i, end: end) else { return nil }
+                } else {
+                    guard skipJSONValue(ptr, index: &i, end: end) else { return nil }
+                }
+            } else if keyLen == 13,
+                      ptr[keyStart] == 0x66, ptr[keyStart + 1] == 0x69, ptr[keyStart + 2] == 0x6E,
+                      ptr[keyStart + 3] == 0x69, ptr[keyStart + 4] == 0x73, ptr[keyStart + 5] == 0x68,
+                      ptr[keyStart + 6] == 0x5F, ptr[keyStart + 7] == 0x72, ptr[keyStart + 8] == 0x65,
+                      ptr[keyStart + 9] == 0x61, ptr[keyStart + 10] == 0x73, ptr[keyStart + 11] == 0x6F,
+                      ptr[keyStart + 12] == 0x6E {
+                // "finish_reason"
+                guard i < end else { return nil }
+                if ptr[i] == 0x22 {
+                    guard let decoded = decodeJSONString(ptr, openQuote: i, end: end) else { return nil }
+                    foundFinishReason = decoded
+                    guard skipJSONValue(ptr, index: &i, end: end) else { return nil }
+                } else {
+                    guard skipJSONValue(ptr, index: &i, end: end) else { return nil }
+                }
+            } else {
+                guard skipJSONValue(ptr, index: &i, end: end) else { return nil }
             }
-            guard skipJSONValue(ptr, index: &i, end: end) else { return nil }
             skipWS()
             if i < end, ptr[i] == 0x2C { i += 1 } // ','
         }

@@ -136,4 +136,36 @@ struct IncrementalChunkTranslatorTests {
         #expect(plainKey != glossaryKey)
         #expect(plainKey != docKey)
     }
+
+    @Test("truncated chunk splits in half and recovers complete translation")
+    func truncatedChunkSplitsAndRecovers() async throws {
+        var calls: [String] = []
+        let longChunk = TextChunk(
+            text: "First sentence explains the architecture clearly. Second sentence describes the runtime pipeline.",
+            startsParagraph: true,
+            index: 0,
+            total: 1
+        )
+        let result = try await IncrementalChunkTranslator.translate(
+            chunks: [longChunk],
+            sourceLanguage: "en",
+            targetLanguage: "ja",
+            form: .plain,
+            context: nil,
+            glossary: [],
+            model: "plamo-0.8b",
+            useChunkCache: true,
+            lookupCache: { _ in nil },
+            onProgress: { _ in },
+            inferChunk: { _, chunk, _, _ in
+                calls.append(chunk.text)
+                if chunk.text.count > 60 {
+                    throw EngineError.truncated
+                }
+                return "[\(chunk.text)]"
+            }
+        )
+        #expect(calls.count == 3)
+        #expect(result.translation == "[First sentence explains the architecture clearly.][Second sentence describes the runtime pipeline.]")
+    }
 }

@@ -116,6 +116,50 @@ public enum TextChunker {
         return out
     }
 
+    /// Splits a single chunk into two non-empty halves for recovery when
+    /// generation hits `finish_reason == "length"`. Prefers a sentence boundary
+    /// near the middle, then whitespace/newline, then character midpoint.
+    public static func splitInHalf(_ text: String) -> (String, String)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 24 else { return nil }
+
+        let targetOffset = trimmed.count / 2
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = trimmed
+        var boundaries: [String.Index] = []
+        tokenizer.enumerateTokens(in: trimmed.startIndex..<trimmed.endIndex) { range, _ in
+            if range.lowerBound > trimmed.startIndex {
+                boundaries.append(range.lowerBound)
+            }
+            return true
+        }
+        if let best = boundaries.min(by: { lhs, rhs in
+            abs(trimmed.distance(from: trimmed.startIndex, to: lhs) - targetOffset)
+                < abs(trimmed.distance(from: trimmed.startIndex, to: rhs) - targetOffset)
+        }) {
+            let left = String(trimmed[..<best]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(trimmed[best...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty, !right.isEmpty {
+                return (left, right)
+            }
+        }
+
+        let mid = trimmed.index(trimmed.startIndex, offsetBy: targetOffset)
+        if let space = trimmed[mid...].firstIndex(where: { $0.isWhitespace })
+            ?? trimmed[..<mid].lastIndex(where: { $0.isWhitespace }) {
+            let left = String(trimmed[..<space]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(trimmed[space...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty, !right.isEmpty {
+                return (left, right)
+            }
+        }
+
+        let left = String(trimmed[..<mid]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = String(trimmed[mid...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !left.isEmpty, !right.isEmpty else { return nil }
+        return (left, right)
+    }
+
     // MARK: internals
 
     private static func normalize(_ text: String) -> String {
