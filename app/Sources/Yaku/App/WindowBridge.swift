@@ -1,13 +1,12 @@
 import SwiftUI
 
-/// Scene identifiers for the two windows the app opens by hand.
+/// The scene identifier of the window the app opens by hand.
 enum WindowID {
     static let manager = "manager"
-    static let onboarding = "onboarding"
 }
 
 /// Lets the AppKit side open the SwiftUI windows (SPEC 4.4: the panel's
-/// 「管理画面で開く」, the menu bar's right-click menu, and the first-run guide).
+/// 「管理画面で開く」, the menu bar's right-click menu), and the first-run guide.
 ///
 /// `openWindow` and `openSettings` only exist inside a scene's environment, so
 /// a SwiftUI view captures them here once it has appeared. The panel is created
@@ -25,7 +24,6 @@ final class WindowBridge {
     var isReady = false
 
     @ObservationIgnored weak var managerWindow: NSWindow?
-    @ObservationIgnored weak var onboardingWindow: NSWindow?
 
     private var pendingOpen: (id: String, action: @MainActor () -> Void)?
 
@@ -53,10 +51,7 @@ final class WindowBridge {
 
     func openOnboarding() {
         AppLog.write("window bridge: open onboarding")
-        guard !raiseExisting(onboardingWindow) else { return }
-        perform(id: WindowID.onboarding) { [weak self] in
-            self?.openWindow?(id: WindowID.onboarding)
-        }
+        OnboardingController.shared.open()
     }
 
     private func raiseExisting(_ window: NSWindow?) -> Bool {

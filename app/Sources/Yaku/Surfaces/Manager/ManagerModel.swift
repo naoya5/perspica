@@ -45,6 +45,10 @@ final class ManagerModel {
     var modelNote: String?
     /// The model whose licence is being shown; the download waits for consent.
     var licenseModel: TranslationModel?
+    /// The model to switch to when its download is done, and what was in use
+    /// when that was asked for (`ModelStore.cacheKey`). It is kept here because
+    /// the first-run guide that asks for it may be closed by then.
+    @ObservationIgnored private var switchWhenFetched: (model: String, from: String)?
 
     init(store: TranslationStore, engine: EngineManager) {
         self.store = store
@@ -207,9 +211,16 @@ final class ManagerModel {
         partialBytesByID[model.id] ?? 0
     }
 
+    /// Whether this is the model the app is set to.
+    func isSelected(_ model: TranslationModel) -> Bool {
+        AppSettings.shared.selectedModelID == model.id && AppSettings.shared.customModelPath.isEmpty
+    }
+
     /// Asks for the licence first (SPEC 4.4: 取得の前に PLaMo Community License を
-    /// 表示し、同意を求める). Consent is remembered.
-    func requestDownload(_ model: TranslationModel) {
+    /// 表示し、同意を求める). Consent is remembered. With `thenUse` the app
+    /// switches to the model as well, as soon as it is there.
+    func requestDownload(_ model: TranslationModel, thenUse: Bool = false) {
+        switchWhenFetched = thenUse ? (model.id, ModelStore.cacheKey()) : nil
         if AppSettings.shared.hasAcceptedLicense(for: model.id) {
             startDownload(model)
         } else {
@@ -225,6 +236,11 @@ final class ManagerModel {
 
     private func startDownload(_ model: TranslationModel) {
         modelNote = nil
+        // Without a model to use meanwhile, the choice counts at once.
+        if switchWhenFetched?.model == model.id, !installed.values.contains(true),
+           AppSettings.shared.customModelPath.isEmpty {
+            AppSettings.shared.selectedModelID = model.id
+        }
         downloader.start(model)
         AppLog.write("manager: download requested \(model.fileName)")
     }
@@ -237,6 +253,15 @@ final class ManagerModel {
     private func modelFinished(_ model: TranslationModel) {
         refreshInstalled()
         modelNote = "\(model.displayName) を取得しました"
+        guard let from = switchWhenFetched?.from, switchWhenFetched?.model == model.id else { return }
+        Task {
+            // The switch restarts the engine, so a translation in progress
+            // finishes first. Whatever was chosen meanwhile stays.
+            while await engine.isAtWork() { try? await Task.sleep(for: .seconds(1)) }
+            guard switchWhenFetched?.model == model.id, ModelStore.cacheKey() == from,
+                  isInstalled(model) else { return }
+            useModel(model)
+        }
     }
 
     func deleteModel(_ model: TranslationModel) {
@@ -250,6 +275,8 @@ final class ManagerModel {
 
     /// 「使う」: switches the model and restarts the engine (SPEC 4.4).
     func useModel(_ model: TranslationModel) {
+        switchWhenFetched = nil
+        guard !isSelected(model) else { return }
         AppSettings.shared.selectedModelID = model.id
         AppSettings.shared.customModelPath = ""
         modelNote = "\(model.displayName) を使います"

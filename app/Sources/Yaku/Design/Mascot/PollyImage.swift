@@ -1,12 +1,9 @@
 import SwiftUI
 
-/// The poses of Polly, the mascot, that the app shows (SPEC 6.6). Each is a
-/// picture in `Resources/Polly.xcassets` under `Polly/<rawValue>`.
+/// The poses of Polly, the mascot, that the app shows as one still picture
+/// (SPEC 6.6). Each is in `Resources/Polly.xcassets` under `Polly/<rawValue>`.
+/// In the first-run guide she moves: see `PollyRig`.
 enum PollyPose: String {
-    /// Waving: the first page of the onboarding.
-    case wave
-    /// Pointing to the right: the onboarding page about the menu bar.
-    case point
     /// Asleep: the empty history.
     case sleep
 }

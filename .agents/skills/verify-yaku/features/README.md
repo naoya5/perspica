@@ -8,6 +8,7 @@ This directory is the maintained source for verifying what a Yaku user can do. R
 | Menu bar panel and HUD | [panel-hud.md](panel-hud.md) | menu bar icon, ⌃⌥K, ⌃⌥J on selected text |
 | Manager window | [manager.md](manager.md) | panel 「履歴」, menu 「管理画面を開く」 |
 | Settings window | [settings.md](settings.md) | ⌘, or menu 「設定…」 |
+| First-run guide | [onboarding.md](onboarding.md) | the first launch |
 | PDF translation | [pdf.md](pdf.md) | drop on the panel or icon, manager PDF page, 「PDF を開く…」 |
 | Screen translation | [screen.md](screen.md) | ⌃⌥O, panel 「画面を翻訳」 |
 

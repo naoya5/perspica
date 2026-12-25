@@ -27,8 +27,15 @@ struct DemoOptions {
     /// `--engine-idle-seconds <秒>`
     var engineIdleSeconds: Double?
     /// `--demo-page translate|pdf|history|glossary|models` for the manager, or
-    /// `1`〜`4` for the onboarding.
+    /// `1`〜`4` for the onboarding, which then starts without its entrance.
     var page: String?
+    /// `--demo-next-at <秒>[,<秒>…]`: go to the next page of the onboarding at
+    /// these times after launch; after the last page it finishes.
+    var nextAt: [Double] = []
+    /// `--demo-grant-at <秒>`: the accessibility permission counts as missing
+    /// until this time after launch and as granted from then on, so its page
+    /// can be seen both ways without touching System Settings.
+    var grantAt: Double?
     /// `--demo-search "<語>"`: type this into the history page's search field.
     var search: String?
     /// `--demo-tab 一般|ショートカット|エンジン|PDF|画面翻訳|プライバシー`
@@ -75,11 +82,12 @@ struct DemoOptions {
     /// at these times after launch (`WindowSnapshot`), for a terminal that has
     /// no screen recording permission.
     var snapshotAt: [Double] = []
-    /// `--demo-click <x>,<y>` with `--demo-click-at <秒>[,<秒>…]`: click that
-    /// point of the frontmost normal window (points from its top left, as in a
-    /// window capture) at these times. The click goes into the app's own event
+    /// `--demo-click <x>,<y>[;<x>,<y>…]` with `--demo-click-at <秒>[,<秒>…]`:
+    /// click that point of the frontmost normal window (points from its top
+    /// left, as in a window capture) at these times, one point after the other
+    /// and then the last one again. The click goes into the app's own event
     /// queue, so the control under it handles it like a real click.
-    var clickPoint: CGPoint?
+    var clickPoints: [CGPoint] = []
     var clickAt: [Double] = []
     /// `--demo-image <png>`: read that image instead of the screen and lay the
     /// translation over it, placed from the screen's top left (SPEC 15).
@@ -101,6 +109,9 @@ struct DemoOptions {
     /// over a bright or a dark background without changing the wallpaper
     /// (SPEC 15).
     var backdrop: String?
+    /// `--demo-screen <番号>`: the display the first-run guide opens on, instead
+    /// of the one with the pointer. 0 is the one that holds the main menu bar.
+    var screen: Int?
 
     static let current = DemoOptions(arguments: CommandLine.arguments)
 
@@ -123,6 +134,8 @@ struct DemoOptions {
             case "--appearance": appearance = next()
             case "--engine-idle-seconds": engineIdleSeconds = next().flatMap(Double.init)
             case "--demo-page": page = next()
+            case "--demo-next-at": nextAt = Self.parseTimes(next())
+            case "--demo-grant-at": grantAt = next().flatMap(Double.init)
             case "--demo-tab": tab = next()
             case "--demo-search": search = next()
             case "--data-dir": dataDir = next()
@@ -141,7 +154,8 @@ struct DemoOptions {
             case "--demo-copy-at": copyAt = Self.parseTimes(next())
             case "--demo-reject-at": rejectAt = Self.parseTimes(next())
             case "--demo-snapshot-at": snapshotAt = Self.parseTimes(next())
-            case "--demo-click": clickPoint = next().flatMap(Self.parseAnchor)
+            case "--demo-click":
+                clickPoints = (next() ?? "").split(separator: ";").compactMap { Self.parseAnchor(String($0)) }
             case "--demo-click-at": clickAt = Self.parseTimes(next())
             case "--demo-image": demoImage = next()
             case "--demo-scale": demoScale = next().flatMap(Double.init)
@@ -150,6 +164,7 @@ struct DemoOptions {
             case "--demo-reduce-transparency": reduceTransparencyDemo = true
             case "--demo-increase-contrast": increaseContrastDemo = true
             case "--demo-backdrop": backdrop = next()
+            case "--demo-screen": screen = next().flatMap(Int.init)
             default: break
             }
             index += 1

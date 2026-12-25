@@ -138,6 +138,13 @@ final class EngineManager {
         scheduleIdleStop()
     }
 
+    /// Whether a PDF job or any request needs the engine right now.
+    func isAtWork() async -> Bool {
+        if pdfWorkCount > 0 { return true }
+        let requests = await slots.inFlight + slots.waiting
+        return requests > 0
+    }
+
     /// Starts the engine in the background without waiting (SPEC 7.1: the
     /// hotkeys begin loading the model right away).
     func warmUp() {

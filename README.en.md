@@ -56,7 +56,8 @@ The `.sha256` file next to the dmg checks the download (`shasum -a 256 -c Perspi
 To look for a newer version, right-click the menu bar icon and choose 「新しい版を確認…」. The app does
 not check for updates itself.
 
-On first launch a short onboarding walks you through downloading a model (see [Models](#models)).
+On first launch Polly, the mascot, walks you through downloading a model (see [Models](#models)). Click or
+press Return to skip the opening animation.
 
 ## Use
 

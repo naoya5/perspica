@@ -1,3 +1,4 @@
+import Foundation
 import Observation
 
 /// Which settings tab is showing, so `--demo-tab` can open one directly
@@ -54,11 +55,19 @@ final class SettingsState {
 @Observable
 final class PermissionState {
     static let shared = PermissionState()
-    private(set) var accessibilityGranted = AccessibilityPermission.isTrusted
+    private(set) var accessibilityGranted = PermissionState.isTrusted
     private(set) var screenRecordingGranted = ScreenRecordingPermission.isGranted
 
     func refresh() {
-        accessibilityGranted = AccessibilityPermission.isTrusted
+        accessibilityGranted = Self.isTrusted
         screenRecordingGranted = ScreenRecordingPermission.isGranted
     }
+
+    /// The system's answer, or that of `--demo-grant-at`, which only changes
+    /// what the notices say and not what the app may do.
+    static var isTrusted: Bool {
+        guard let time = DemoOptions.current.grantAt else { return AccessibilityPermission.isTrusted }
+        return ProcessInfo.processInfo.systemUptime - demoStart >= time
+    }
+    private static let demoStart = ProcessInfo.processInfo.systemUptime
 }

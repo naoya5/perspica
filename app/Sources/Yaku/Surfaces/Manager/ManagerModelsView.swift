@@ -37,8 +37,7 @@ struct ManagerModelsView: View {
     private func card(_ entry: TranslationModel) -> some View {
         let installed = model.isInstalled(entry)
         let downloading = model.downloader.state.modelID == entry.id && model.downloader.state.isActive
-        let selected = AppSettings.shared.selectedModelID == entry.id
-            && AppSettings.shared.customModelPath.isEmpty
+        let selected = model.isSelected(entry)
         // The engine is running the development file for this entry, so say
         // that instead of 「未取得」 (SPEC 15).
         let development = !installed && !downloading
@@ -299,7 +298,7 @@ struct LicenseSheet: View {
         VStack(alignment: .leading, spacing: Design.Space.m) {
             Text("PLaMo Community License")
                 .font(.system(size: Design.Font.sectionTitle, weight: .semibold))
-            Text("2026年11月9日改訂 · Built with PLaMo")
+            Text(Self.revision)
                 .font(.system(size: Design.Font.caption))
                 .foregroundStyle(.secondary)
             Text("\(entry.displayName) を取得する前に、ライセンスを確認してください。")
@@ -308,7 +307,7 @@ struct LicenseSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             ScrollView {
-                Text(Self.cachedLicenseText ?? "ライセンスの全文を読み込めません。アプリを入れ直してください。公式ページでも全文を確認できます。")
+                Text(Self.fullText ?? Self.missingText)
                     .font(.system(size: Design.Font.caption))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -332,7 +331,7 @@ struct LicenseSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.glassProminent)
-                .disabled(Self.cachedLicenseText == nil)
+                .disabled(Self.fullText == nil)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -340,10 +339,13 @@ struct LicenseSheet: View {
         .frame(width: 560)
     }
 
+    static let revision = "2026年11月9日改訂 · Built with PLaMo"
+    static let missingText = "ライセンスの全文を読み込めません。アプリを入れ直してください。公式ページでも全文を確認できます。"
+
     /// Cached once so opening or redrawing the sheet never re-reads the bundle
     /// file synchronously. Do not accept an abbreviated or missing copy of the
-    /// publisher's terms.
-    private static let cachedLicenseText: String? = {
+    /// publisher's terms. The first-run guide shows it on its card.
+    static let fullText: String? = {
         if let url = Bundle.main.url(forResource: "PLAMO-COMMUNITY-LICENSE-en", withExtension: "txt"),
            let text = try? String(contentsOf: url, encoding: .utf8) {
             return text

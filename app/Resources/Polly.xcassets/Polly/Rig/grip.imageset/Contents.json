@@ -1,14 +1,9 @@
 {
   "images": [
     {
-      "filename": "polly-wave.png",
+      "filename": "grip.png",
       "idiom": "universal",
       "scale": "1x"
-    },
-    {
-      "filename": "polly-wave@2x.png",
-      "idiom": "universal",
-      "scale": "2x"
     }
   ],
   "info": {

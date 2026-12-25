@@ -134,6 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             + "dataDir=\(AppPaths.isUsingDataDirectory)")
 
         setUpMenuBar()
+        OnboardingController.shared.model = managerModel
+        OnboardingController.shared.menuBarIcon = { [weak self] in self?.menuBar?.buttonFrame }
         // SPEC 15: a light or dark picture behind the glass, so the
         // surfaces can be photographed over both without touching the Mac's
         // wallpaper. It sits below the app's own windows.
@@ -1187,12 +1189,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // `--demo-click` / `--demo-click-at`: a click on that point.
-        if let point = demo.clickPoint {
-            for time in demo.clickAt {
-                DispatchQueue.main.asyncAfter(deadline: .now() + time) { [weak self] in
-                    self?.postDemoClick(at: point)
-                }
+        // `--demo-click` / `--demo-click-at`: a click on each of those points.
+        for (index, time) in demo.clickAt.enumerated() where !demo.clickPoints.isEmpty {
+            let point = demo.clickPoints[min(index, demo.clickPoints.count - 1)]
+            DispatchQueue.main.asyncAfter(deadline: .now() + time) { [weak self] in
+                self?.postDemoClick(at: point)
             }
         }
 
@@ -1264,9 +1265,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
         case "onboarding":
-            AppLog.write("demo: onboarding page=\(demo.page ?? "1")")
+            // With a page the card is there at once; without one the entrance plays.
+            let step = demo.page.flatMap(Int.init).flatMap(OnboardingFlow.Step.init(rawValue:))
+            AppLog.write("demo: onboarding page=\(demo.page ?? "entrance")")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
-                WindowBridge.shared.openOnboarding()
+                OnboardingController.shared.open(step: step ?? .welcome, entrance: step == nil)
+            }
+            for time in demo.nextAt {
+                DispatchQueue.main.asyncAfter(deadline: .now() + time) {
+                    OnboardingController.shared.demoAdvance()
+                }
             }
 
         case "panel":
