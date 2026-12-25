@@ -21,10 +21,9 @@ final class OnboardingFlow {
     var areWordsShown = false
     /// The menu bar has no room for the icon beside the notch.
     var isIconBehindNotch = false
-    /// The model the second page has picked.
-    var picked: String = AppSettings.shared.selectedModelID
-    /// The model this guide started to fetch. It becomes the one in use.
-    var wanted: String?
+    /// The model that is ticked on the second page, which is the one the app is
+    /// going to use. None while it uses a file of the reader's own.
+    var picked: String?
 
     @ObservationIgnored var onStep: (Step) -> Void = { _ in }
     @ObservationIgnored var onReaction: (Reaction) -> Void = { _ in }
@@ -33,12 +32,13 @@ final class OnboardingFlow {
 
     init(step: Step) {
         self.step = step
-        if ModelCatalog.models.contains(where: { $0.id == picked }) == false {
-            picked = ModelCatalog.defaultModelID
+        let settings = AppSettings.shared
+        if settings.customModelPath.isEmpty {
+            picked = ModelCatalog.model(id: settings.selectedModelID)?.id ?? ModelCatalog.defaultModelID
         }
     }
 
-    var pickedModel: TranslationModel? { ModelCatalog.models.first { $0.id == picked } }
+    var pickedModel: TranslationModel? { ModelCatalog.model(id: picked) }
 
     func go(to next: Step) {
         guard next != step else { return }

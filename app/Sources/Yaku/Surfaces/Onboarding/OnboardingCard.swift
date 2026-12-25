@@ -50,7 +50,9 @@ struct OnboardingCard: View {
         .frame(width: OnboardingLayout.window.width, height: OnboardingLayout.window.height)
         .environment(\.colorScheme, .dark)
         .onChange(of: license?.id) { flow.onReaction(.turned) }
-        .onChange(of: model.downloader.state.phase) { _, phase in downloadChanged(phase) }
+        .onChange(of: model.downloader.state.phase) { _, phase in
+            if phase == .finished { flow.onReaction(.fetched) }
+        }
         .onChange(of: PermissionState.shared.accessibilityGranted) { _, granted in
             if granted { flow.onReaction(.granted) }
         }
@@ -130,25 +132,6 @@ struct OnboardingCard: View {
         .padding(.top, 9)
         .padding(.trailing, 9)
         .opacity(flow.areWordsShown ? 1 : 0)
-    }
-
-    /// The model this guide fetched becomes the one in use: at once when there
-    /// is none yet, otherwise when it is ready.
-    private func downloadChanged(_ phase: ModelDownloadState.Phase) {
-        guard let wanted = flow.wanted, model.downloader.state.modelID == wanted,
-              let entry = ModelCatalog.models.first(where: { $0.id == wanted }) else { return }
-        switch phase {
-        case .downloading:
-            if !model.installed.values.contains(true), AppSettings.shared.customModelPath.isEmpty {
-                AppSettings.shared.selectedModelID = wanted
-            }
-        case .finished:
-            flow.wanted = nil
-            if AppSettings.shared.selectedModelID != wanted { model.useModel(entry) }
-            flow.onReaction(.fetched)
-        default:
-            break
-        }
     }
 }
 
@@ -245,18 +228,23 @@ private struct OnboardingPage: View {
     private var modelList: some View {
         VStack(spacing: 8) {
             ForEach(ModelCatalog.models) { entry in
+                let download = model.downloader.state.modelID == entry.id ? model.downloader.state : nil
+                let isInstalled = model.isInstalled(entry)
                 OnboardingModelRow(
                     entry: entry,
                     isPicked: flow.picked == entry.id,
-                    isInstalled: model.isInstalled(entry),
-                    download: model.downloader.state.modelID == entry.id ? model.downloader.state : nil,
+                    isInstalled: isInstalled,
+                    download: download,
                     onPick: { pick(entry) },
                     onCancel: { model.cancelDownload() })
+                // One download at a time: until it is done, only a model that
+                // is there or on its way can be ticked.
+                .disabled(model.downloader.state.isActive && download == nil && !isInstalled)
             }
             HStack(spacing: 0) {
                 Text("Built with PLaMo")
                 Spacer(minLength: 8)
-                Button(hasOwnFile ? "手元のファイルを使用中" : "手元のファイルを使う…") { chooseExistingFile() }
+                Button(flow.picked == nil ? "手元のファイルを使用中" : "手元のファイルを使う…") { chooseExistingFile() }
                     .buttonStyle(.plain)
                     .help("手元の GGUF を選べます（開発用）")
             }
@@ -319,25 +307,27 @@ private struct OnboardingPage: View {
 
     // MARK: going on
 
-    private var hasOwnFile: Bool { !AppSettings.shared.customModelPath.isEmpty }
-
     private var primary: (title: String, action: () -> Void) {
         switch step {
         case .welcome:
             return ("はじめる", flow.advance)
         case .model:
-            guard let entry = flow.pickedModel, !model.isInstalled(entry), !hasOwnFile,
-                  !model.downloader.state.isActive else { return ("続ける", flow.advance) }
-            return ("取得する（\(entry.sizeInGigabytes)）", {
-                flow.wanted = entry.id
-                model.requestDownload(entry)
-            })
+            guard let entry = flow.pickedModel, !model.isInstalled(entry),
+                  !model.downloader.state.isActive else { return ("続ける", goOnWithModel) }
+            return ("取得する（\(entry.sizeInGigabytes)）", { model.requestDownload(entry, thenUse: true) })
         case .permission:
             if granted { return ("続ける", flow.advance) }
             return ("システム設定を開く", { AccessibilityPermission.openSettings() })
         case .menuBar:
             return ("使い始める", flow.advance)
         }
+    }
+
+    /// The ticked model is the one in use from here on. One that is still being
+    /// fetched follows by itself (`ManagerModel.requestDownload`).
+    private func goOnWithModel() {
+        if let entry = flow.pickedModel, model.isInstalled(entry) { model.useModel(entry) }
+        flow.advance()
     }
 
     /// The pages that ask for something can be passed over.
@@ -389,6 +379,7 @@ private struct OnboardingPage: View {
             .map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         model.useExistingFile(url)
+        flow.picked = nil
     }
 }
 

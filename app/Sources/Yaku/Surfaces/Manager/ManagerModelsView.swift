@@ -37,8 +37,7 @@ struct ManagerModelsView: View {
     private func card(_ entry: TranslationModel) -> some View {
         let installed = model.isInstalled(entry)
         let downloading = model.downloader.state.modelID == entry.id && model.downloader.state.isActive
-        let selected = AppSettings.shared.selectedModelID == entry.id
-            && AppSettings.shared.customModelPath.isEmpty
+        let selected = model.isSelected(entry)
         // The engine is running the development file for this entry, so say
         // that instead of 「未取得」 (SPEC 15).
         let development = !installed && !downloading

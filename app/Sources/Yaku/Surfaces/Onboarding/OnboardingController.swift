@@ -484,7 +484,6 @@ final class OnboardingController: NSObject, NSWindowDelegate {
         if isLeaving { return WindowBridge.shared.openManager() }
         open(step: old.step, entrance: false)
         flow?.picked = old.picked
-        flow?.wanted = old.wanted
     }
 
     private func run() {
