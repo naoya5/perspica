@@ -52,25 +52,20 @@ public enum NativePDFTranslator {
         guard let document = CGPDFDocument(input as CFURL) else { throw Failure.unreadable }
         guard !document.isEncrypted else { throw Failure.encrypted }
 
-        // 1. Read every page we translate, interpreting and analyzing layout in parallel.
-        var pages = try await analyzePages(in: document, input: input, selected: options.pages) { done, total in
-            progress(0.1 * Double(done) / Double(max(total, 1)), PDFStage.layout)
-        }
-
-        // 2. Translate every unique paragraph that asks for it, a few at a time.
-        let jobs = pages.enumerated().flatMap { pageOffset, work in
-            work.paragraphs.indices.filter { work.paragraphs[$0].translate }.map { (pageOffset, $0) }
-        }
-        guard !jobs.isEmpty else { throw Failure.noText }
-        let translations = try await translateAll(jobs: jobs, pages: pages, concurrency: options.concurrency,
-                                                  translate: translate) { done in
-            progress(0.1 + 0.8 * Double(done) / Double(max(jobs.count, 1)), PDFStage.translating)
-        }
-        // A paragraph the model returned unchanged (references, names, code)
-        // keeps its original glyphs instead of being redrawn in another font.
-        for ((pageOffset, paragraphIndex), pieces) in zip(jobs, translations) {
-            if let pieces { pages[pageOffset].pieces[paragraphIndex] = pieces }
-        }
+        // 1–2. Pipeline page analysis directly into paragraph translation:
+        // as soon as a page finishes content interpretation and layout
+        // analysis, its paragraphs enter the shared translation workers
+        // (with document-wide deduplication) while remaining pages analyze.
+        let pipelined = try await analyzeAndTranslatePipeline(
+            in: document,
+            input: input,
+            selected: options.pages,
+            concurrency: options.concurrency,
+            translate: translate,
+            progress: progress
+        )
+        var pages = pipelined.pages
+        guard pipelined.totalParagraphs > 0 else { throw Failure.noText }
         for offset in pages.indices { pages[offset].restoreDroppedText() }
 
         // 3. Strip the text and compose the output.
@@ -116,9 +111,11 @@ public enum NativePDFTranslator {
                     pages: Dictionary(uniqueKeysWithValues: pages.map { ($0.index, $0) }),
                     to: monoOutput, dualOutput: dualOutput)
         progress(1, PDFStage.writing)
-        let fallbacks = translations.filter { $0?.isFallback ?? false }.count
-        let unchanged = translations.filter { $0 == nil }.count
-        return Result(paragraphs: jobs.count, formulaFallbacks: fallbacks, unchanged: unchanged)
+        return Result(
+            paragraphs: pipelined.totalParagraphs,
+            formulaFallbacks: pipelined.formulaFallbacks,
+            unchanged: pipelined.unchanged
+        )
     }
 
     // MARK: - Analysis
@@ -491,6 +488,263 @@ public enum NativePDFTranslator {
     private struct UniqueJobGroup: Sendable {
         let sampleSegments: [PDFTextSegment]
         let occurrences: [(position: Int, formulas: [PDFTextSegment])]
+    }
+
+    private struct PipelinedResult: Sendable {
+        var pages: [PageWork]
+        var totalParagraphs: Int
+        var formulaFallbacks: Int
+        var unchanged: Int
+    }
+
+    private struct QueuedParagraph: Sendable {
+        let pageOffset: Int
+        let paragraphIndex: Int
+        let key: TranslationKey
+        let segments: [PDFTextSegment]
+        let formulas: [PDFTextSegment]
+    }
+
+    /// Coordinates document-wide deduplication and bounded concurrency while
+    /// pages stream in from layout analysis.
+    private actor PipelineCoordinator {
+        private let concurrency: Int
+        private var inFlight: [TranslationKey: Task<Translated?, Error>] = [:]
+        private var activeSlots = 0
+        private var waiters: [CheckedContinuation<Void, Error>] = []
+
+        init(concurrency: Int) {
+            self.concurrency = max(1, concurrency)
+        }
+
+        private func acquireSlot() async throws {
+            try Task.checkCancellation()
+            if activeSlots < concurrency {
+                activeSlots += 1
+                return
+            }
+            try await withCheckedThrowingContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+
+        private func releaseSlot() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.resume()
+            } else {
+                activeSlots = max(0, activeSlots - 1)
+            }
+        }
+
+        func translate(
+            key: TranslationKey,
+            segments: [PDFTextSegment],
+            using translate: @escaping Translate
+        ) async throws -> Translated? {
+            if let existing = inFlight[key] {
+                return try await existing.value
+            }
+            let task = Task<Translated?, Error> {
+                try await self.acquireSlot()
+                defer { Task { self.releaseSlot() } }
+                return try await NativePDFTranslator.translateParagraph(segments, translate: translate)
+            }
+            inFlight[key] = task
+            return try await task.value
+        }
+
+        func cancelAll() {
+            for task in inFlight.values { task.cancel() }
+            while !waiters.isEmpty {
+                waiters.removeFirst().resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    /// Serializes lazy PDFKit glyph recovery across concurrent page analyzers.
+    private actor PDFKitRecoveryGate {
+        private let input: URL
+        private var document: PDFDocument?
+        private var loaded = false
+
+        init(input: URL) {
+            self.input = input
+        }
+
+        func recover(_ glyphs: [PDFGlyph], pageIndex: Int) -> [PDFGlyph] {
+            if !loaded {
+                loaded = true
+                document = PDFDocument(url: input)
+            }
+            guard let pdfPage = document?.page(at: pageIndex) else { return glyphs }
+            var copy = glyphs
+            PDFTextRecovery.fill(&copy, from: pdfPage)
+            return copy
+        }
+    }
+
+    /// Runs page interpretation + layout analysis and paragraph translation as a
+    /// pipelined producer-consumer flow so page 1 starts translating immediately
+    /// while subsequent pages are still being analyzed.
+    private static func analyzeAndTranslatePipeline(
+        in document: CGPDFDocument,
+        input: URL,
+        selected: Set<Int>?,
+        concurrency: Int,
+        translate: @escaping Translate,
+        progress: @escaping Progress
+    ) async throws -> PipelinedResult {
+        var snapshots: [PDFPageSnapshot] = []
+        let totalPages = document.numberOfPages
+        snapshots.reserveCapacity(selected?.count ?? totalPages)
+        for index in 0..<totalPages where selected?.contains(index) ?? true {
+            try Task.checkCancellation()
+            guard let page = document.page(at: index + 1) else { continue }
+            snapshots.append(PDFPageReader.snapshot(page, index: index))
+        }
+        guard !snapshots.isEmpty else {
+            return PipelinedResult(pages: [], totalParagraphs: 0, formulaFallbacks: 0, unchanged: 0)
+        }
+
+        let pageCount = snapshots.count
+        let analyzerLimit = min(pageCount, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        let recoveryGate = PDFKitRecoveryGate(input: input)
+        let coordinator = PipelineCoordinator(concurrency: concurrency)
+
+        var works = [PageWork?](repeating: nil, count: pageCount)
+        var analyzedPages = 0
+        var totalParagraphs = 0
+        var completedParagraphs = 0
+        var formulaFallbacks = 0
+        var unchanged = 0
+
+        enum Event: Sendable {
+            case pageAnalyzed(offset: Int, work: PageWork, paragraphs: [QueuedParagraph])
+            case paragraphTranslated(pageOffset: Int, paragraphIndex: Int, translated: Translated?)
+        }
+
+        do {
+            try await withThrowingTaskGroup(of: Event.self) { group in
+                var nextPage = 0
+
+                func enqueuePage() {
+                    guard nextPage < pageCount else { return }
+                    let offset = nextPage
+                    let snapshot = snapshots[offset]
+                    nextPage += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        var interpreted = PDFPageReader.interpret(snapshot)
+                        let needsRecovery = interpreted.glyphs.contains {
+                            $0.unicode.isEmpty && $0.renderMode != 3 && $0.renderMode != 7
+                        }
+                        if needsRecovery {
+                            interpreted.glyphs = await recoveryGate.recover(interpreted.glyphs, pageIndex: snapshot.index)
+                        }
+                        try Task.checkCancellation()
+                        let paragraphs = keepingFigureLabels(
+                            PDFLayoutAnalyzer.paragraphs(
+                                glyphs: interpreted.glyphs,
+                                graphics: interpreted.graphics,
+                                pageBox: snapshot.cropBox
+                            ),
+                            in: interpreted
+                        )
+                        let work = PageWork(
+                            index: snapshot.index,
+                            mediaBox: snapshot.mediaBox,
+                            cropBox: snapshot.cropBox,
+                            page: interpreted,
+                            paragraphs: paragraphs,
+                            formStreamKeys: snapshot.formStreamKeys
+                        )
+                        let queued: [QueuedParagraph] = paragraphs.indices.compactMap { pIndex in
+                            guard paragraphs[pIndex].translate else { return nil }
+                            let segments = paragraphs[pIndex].segments
+                            let (source, formulas) = PDFFormulaPlaceholders.source(for: segments)
+                            let plainSource = formulas.isEmpty ? "" : PDFFormulaPlaceholders.plainSource(for: segments)
+                            let key = TranslationKey(source: source, plainSource: plainSource)
+                            return QueuedParagraph(
+                                pageOffset: offset,
+                                paragraphIndex: pIndex,
+                                key: key,
+                                segments: segments,
+                                formulas: formulas
+                            )
+                        }
+                        return .pageAnalyzed(offset: offset, work: work, paragraphs: queued)
+                    }
+                }
+
+                for _ in 0..<analyzerLimit { enqueuePage() }
+
+                while let event = try await group.next() {
+                    switch event {
+                    case .pageAnalyzed(let offset, let work, let queued):
+                        works[offset] = work
+                        analyzedPages += 1
+                        totalParagraphs += queued.count
+                        enqueuePage()
+
+                        for item in queued {
+                            group.addTask {
+                                let translated = try await coordinator.translate(
+                                    key: item.key,
+                                    segments: item.segments,
+                                    using: translate
+                                )
+                                let localized: Translated? = translated.map {
+                                    Translated(
+                                        pieces: $0.pieces,
+                                        formulas: $0.isFallback ? [] : item.formulas,
+                                        isFallback: $0.isFallback
+                                    )
+                                }
+                                return .paragraphTranslated(
+                                    pageOffset: item.pageOffset,
+                                    paragraphIndex: item.paragraphIndex,
+                                    translated: localized
+                                )
+                            }
+                        }
+
+                        if completedParagraphs == 0 {
+                            progress(0.1 * Double(analyzedPages) / Double(max(pageCount, 1)), PDFStage.layout)
+                        }
+
+                    case .paragraphTranslated(let pageOffset, let paragraphIndex, let translated):
+                        if let translated {
+                            works[pageOffset]?.pieces[paragraphIndex] = translated
+                            if translated.isFallback { formulaFallbacks += 1 }
+                        } else {
+                            unchanged += 1
+                        }
+                        completedParagraphs += 1
+                        // Estimate total paragraphs smoothly while later pages are still analyzing.
+                        let estimatedTotal: Int
+                        if analyzedPages < pageCount {
+                            let avg = Double(max(totalParagraphs, 1)) / Double(max(analyzedPages, 1))
+                            estimatedTotal = max(totalParagraphs, Int((avg * Double(pageCount)).rounded(.up)))
+                        } else {
+                            estimatedTotal = max(totalParagraphs, 1)
+                        }
+                        let fraction = min(0.89, 0.1 + 0.8 * Double(completedParagraphs) / Double(estimatedTotal))
+                        progress(fraction, PDFStage.translating)
+                    }
+                }
+            }
+        } catch {
+            await coordinator.cancelAll()
+            throw error
+        }
+
+        return PipelinedResult(
+            pages: works.compactMap { $0 },
+            totalParagraphs: totalParagraphs,
+            formulaFallbacks: formulaFallbacks,
+            unchanged: unchanged
+        )
     }
 
     static func translateAll(jobs: [(Int, Int)], pages: [PageWork], concurrency: Int,
