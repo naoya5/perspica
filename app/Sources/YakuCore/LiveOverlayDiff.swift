@@ -935,4 +935,60 @@ public enum LiveOverlayDiff {
             indexesNeedingTranslation: indexesNeedingTranslation
         )
     }
+
+    // MARK: - Partial-region scroll OCR planning
+
+    /// Describes the newly exposed horizontal band to OCR on a high-confidence
+    /// vertical scroll, so unchanged regions can reuse shifted prior blocks.
+    public struct ScrollStripPlan: Sendable, Equatable {
+        /// Pixel rectangle (top-left origin) to crop and pass to Vision OCR.
+        public let ocrRegion: CGRect
+        /// Estimated vertical scroll displacement in pixels (`dyPixels`).
+        public let dyPixels: CGFloat
+
+        public init(ocrRegion: CGRect, dyPixels: CGFloat) {
+            self.ocrRegion = ocrRegion
+            self.dyPixels = dyPixels
+        }
+
+        /// True when a shifted prior block rectangle remains inside the image
+        /// and does not intersect `ocrRegion` (so it can be carried over
+        /// without risking overlap or split lines near the strip boundary).
+        public func canRetain(shiftedRect: CGRect, in imageSize: CGSize) -> Bool {
+            let bounds = CGRect(origin: .zero, size: imageSize)
+            guard bounds.contains(shiftedRect) else { return false }
+            return !shiftedRect.intersects(ocrRegion)
+        }
+    }
+
+    /// Computes a partial-OCR strip plan for a confident vertical scroll.
+    /// Returns `nil` when confidence is too low or the displacement is too
+    /// small/large (in which case the caller falls back to full-frame OCR).
+    public static func scrollStripPlan(
+        imageSize: CGSize,
+        estimate: VerticalScrollEstimate,
+        marginPixels: CGFloat = 64,
+        minimumConfidence: Double = 0.72
+    ) -> ScrollStripPlan? {
+        guard imageSize.width >= 32, imageSize.height >= 64 else { return nil }
+        guard estimate.confidence >= minimumConfidence else { return nil }
+        let absDy = abs(estimate.dyPixels)
+        guard absDy >= imageSize.height * 0.04, absDy <= imageSize.height * 0.65 else { return nil }
+
+        let margin = max(0, marginPixels)
+        let stripHeight = min(imageSize.height, (absDy + margin).rounded(.up))
+        // If the strip covers almost the entire frame, full OCR is cleaner.
+        guard stripHeight < imageSize.height * 0.80 else { return nil }
+
+        let region: CGRect
+        if estimate.dyPixels < 0 {
+            // Content moved upward (user scrolled down): new text enters at the bottom.
+            let minY = max(0, (imageSize.height - stripHeight).rounded(.down))
+            region = CGRect(x: 0, y: minY, width: imageSize.width, height: imageSize.height - minY)
+        } else {
+            // Content moved downward (user scrolled up): new text enters at the top.
+            region = CGRect(x: 0, y: 0, width: imageSize.width, height: stripHeight)
+        }
+        return ScrollStripPlan(ocrRegion: region, dyPixels: estimate.dyPixels)
+    }
 }
