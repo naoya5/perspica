@@ -152,17 +152,13 @@ final class TranslationCoordinator {
     /// priority is 対話 > 画面 > PDF, so the screen overlay gives way here.
     var onDialogueRequestStarted: (() -> Void)?
 
-    /// How often streamed text is published to the panel.
+    /// How often streamed text is published to the active surface.
     ///
-    /// The first piece is published at once; after that the panel waits this
-    /// long. Early versions published on every streamed piece, which re-laid out and
-    /// redrew the whole translation dozens of times a second. Profiling measured
-    /// 100ms, 300ms, 500ms and 2000ms against each other and found no
-    /// reproducible difference (19.3-19.8% CPU at every setting),
-    /// because the reveal's own redraw sets the cost. 300ms is kept anyway: it
-    /// holds the publish rate below the reveal rate, so no layout work is done
-    /// for text that cannot be seen yet.
-    private static let publishInterval = Duration.milliseconds(300)
+    /// The first piece is published at once; after that the coordinator waits
+    /// 100ms before publishing again. That batches token-by-token bursts while
+    /// keeping the 60Hz adaptive reveal continuously fed without 300ms
+    /// staircase pauses between chunks.
+    private static let publishInterval = Duration.milliseconds(100)
 
     init(engine: EngineManager, store: TranslationStore) {
         self.engine = engine
@@ -263,13 +259,16 @@ final class TranslationCoordinator {
         translateHUD(text: hud.sourceText, context: hud.context, frontApp: hud.frontApp)
     }
 
-    func dismissHUD() {
-        // Only the HUD's own request is cancelled. A notice (nothing selected,
-        // permission missing) or a click outside the HUD must not stop a panel
-        // or manager translation that is streaming at the same time.
+    /// Cancels an in-flight HUD request without clearing what is on screen,
+    /// so the HUD can finish fading out before its contents are wiped.
+    func cancelHUDRequest() {
         if currentSurface == .hud {
-            cancelCurrent(reason: "hud dismissed", keeping: nil)
+            cancelCurrent(reason: "hud dismissed", keeping: .hud)
         }
+    }
+
+    /// Resets the HUD state once it is no longer visible.
+    func clearHUDState() {
         hud.phase = .empty
         hud.translation = ""
         hud.elapsed = nil
@@ -277,6 +276,14 @@ final class TranslationCoordinator {
         hud.usedCache = false
         hud.context = nil
         hud.frontApp = nil
+    }
+
+    func dismissHUD() {
+        // Only the HUD's own request is cancelled. A notice (nothing selected,
+        // permission missing) or a click outside the HUD must not stop a panel
+        // or manager translation that is streaming at the same time.
+        cancelHUDRequest()
+        clearHUDState()
     }
 
     // MARK: manager input (SPEC 4.4)
